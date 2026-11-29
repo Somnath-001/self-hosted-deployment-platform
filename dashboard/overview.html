@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f3f6fc"><title>DeployHub · Platform overview</title><link rel="stylesheet" href="/pages.css"></head>
+<body>
+<header class="topbar"><a class="brand" href="/overview">Deploy<span>Hub</span></a><nav class="nav" aria-label="Main navigation"><a href="/overview" aria-current="page">Overview</a><a href="/architecture">Architecture</a><a href="/security">Security</a><a id="accountLink" href="/login">Sign in</a><a id="registerLink" class="nav-cta" href="/register">Get started</a></nav></header>
+<main class="wrap">
+<section class="hero"><div class="eyebrow">Self-hosted application delivery</div><h1>From repository to running application, with every step visible.</h1><p>DeployHub brings deployments, health checks, release history, and administrative controls into one focused workspace you run yourself.</p><div class="actions"><a id="dashboardCta" class="btn primary" href="/login">Open your dashboard</a><a class="btn" href="/architecture">Explore the architecture&nbsp; →</a></div><div class="metric-row"><div class="metric"><strong>Repository based</strong><span>Deploy from a GitHub source</span></div><div class="metric"><strong>Containerized</strong><span>Build and run with Docker</span></div><div class="metric"><strong>Health checked</strong><span>Verify before serving traffic</span></div><div class="metric"><strong>Role controlled</strong><span>User and admin access</span></div></div></section>
+<section class="section"><div class="section-head"><div class="eyebrow">One deployment workspace</div><h2>Operate with context, not guesswork.</h2><p>See application status and the actions that led there, then use the same workspace to deploy or manage services.</p></div><div class="grid"><article class="card"><div class="icon">↗</div><h3>Deploy with feedback</h3><p>Follow validation, source checkout, runtime detection, image building, rollout, and health checks while a deployment runs.</p></article><article class="card"><div class="icon">◷</div><h3>Track every release</h3><p>Review recent activity and deployment history, including outcomes and version details.</p></article><article class="card"><div class="icon">⌘</div><h3>Keep administrators in control</h3><p>Give administrators an all-applications view, stop controls, and an audit trail for operational actions.</p></article></div></section>
+<section class="section"><div class="section-head"><div class="eyebrow">How a release moves</div><h2>A guarded path to production</h2></div><div class="flow"><div class="flow-step"><span class="num">01 · SOURCE</span><b>Choose a repository</b><p>Select the repository, branch, app name, and runtime.</p></div><div class="flow-step"><span class="num">02 · CHECK</span><b>Validate changes</b><p>Check the source and compare API contracts when supplied.</p></div><div class="flow-step"><span class="num">03 · BUILD</span><b>Create an image</b><p>Build a container image for the selected application.</p></div><div class="flow-step"><span class="num">04 · VERIFY</span><b>Check health</b><p>Run candidate health checks before completing rollout.</p></div><div class="flow-step"><span class="num">05 · RECORD</span><b>Update the history</b><p>Save the deployment outcome and activity events.</p></div></div></section>
+<div class="callout"><strong>Designed for self-hosting.</strong> The controller and its JSON-backed records run in your environment, with Docker handling application containers.</div>
+<footer class="footer"><span>DeployHub · Application delivery control plane</span><span><a href="/architecture">Architecture</a> · <a href="/security">Security and roles</a></span></footer>
+</main><script>
+(() => {
+  const token = localStorage.getItem('deployhub-token');
+  if (!token) return;
+
+  const role = localStorage.getItem('deployhub-role') || 'user';
+  const isAdmin = role === 'admin';
+  const dashboardCta = document.getElementById('dashboardCta');
+  dashboardCta.href = isAdmin ? '/admin' : '/dashboard';
+  dashboardCta.textContent = isAdmin ? 'Open admin dashboard' : 'Open your dashboard';
+
+  const accountLink = document.getElementById('accountLink');
+  accountLink.href = isAdmin ? '/admin' : '/dashboard';
+  accountLink.textContent = isAdmin ? 'Admin dashboard' : 'My dashboard';
+  document.getElementById('registerLink')?.remove();
+
+  const signOut = document.createElement('a');
+  signOut.href = '#sign-out';
+  signOut.textContent = 'Sign out';
+  signOut.addEventListener('click', event => {
+    event.preventDefault();
+    localStorage.removeItem('deployhub-token');
+    localStorage.removeItem('deployhub-role');
+    location.href = '/login';
+  });
+  document.querySelector('.nav').appendChild(signOut);
+})();
+</script>
+</body></html>

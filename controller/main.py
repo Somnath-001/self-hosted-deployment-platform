@@ -1,18 +1,329 @@
-from fastapi import FastAPI, Request
+from fastapi import HTTPException
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi import Depends
+import os
+import sys
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from analyzer.api_analyzer import analyze_changes
 from fastapi.responses import FileResponse
+from fastapi import FastAPI, Request
 import json
 import docker
 import time
 import requests
 import threading
+import shutil
+import subprocess
+import tempfile
+import re
+import hashlib
+import secrets
+import jwt
+import uuid
+from contextvars import ContextVar
+from datetime import datetime, timedelta, timezone
+from starlette.concurrency import run_in_threadpool
+
+sys.path.append(
+    os.path.dirname(
+        os.path.dirname(
+            os.path.abspath(__file__)
+        )
+    )
+)
+
+from analyzer.api_analyzer import analyze_changes
 
 app = FastAPI(title="Deployment Controller")
 
+def load_secret_key():
+    """Use a configured key or create a private key that survives reloads."""
+    configured_key = os.environ.get("DEPLOYHUB_SECRET_KEY")
+    if configured_key:
+        return configured_key
+
+    key_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".secret_key")
+    try:
+        with open(key_path, "r") as key_file:
+            existing_key = key_file.read().strip()
+            if existing_key:
+                return existing_key
+    except FileNotFoundError:
+        pass
+
+    generated_key = secrets.token_hex(32)
+    try:
+        descriptor = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        with open(key_path, "r") as key_file:
+            existing_key = key_file.read().strip()
+        if not existing_key:
+            raise RuntimeError("DeployHub secret key file is empty")
+        return existing_key
+
+    with os.fdopen(descriptor, "w") as key_file:
+        key_file.write(generated_key)
+    return generated_key
+
+
+SECRET_KEY = load_secret_key()
+TOKEN_EXPIRY_HOURS = 24
+
+USERS_FILE = "users.json"
+DEPLOYMENT_USER = ContextVar("deployment_user", default=None)
+DEPLOYMENT_ID = ContextVar("deployment_id", default=None)
+LOG_LOCK = threading.RLock()
+
+
+def hash_password(password):
+    return hashlib.sha256(
+        password.encode("utf-8")
+    ).hexdigest()
+
+
+def load_users():
+    try:
+        with open(USERS_FILE, "r") as file:
+            return json.load(file)
+    except FileNotFoundError:
+        return {"users": {}}
+
+
+def save_users(users):
+    with open(USERS_FILE, "w") as file:
+        json.dump(users, file, indent=2)
+
+
+def create_token(user_id):
+    user = load_users().get("users", {}).get(user_id, {})
+    payload = {
+        "user_id": user_id,
+        "role": user.get("role", "user"),
+        "exp": datetime.now(timezone.utc)
+        + timedelta(hours=TOKEN_EXPIRY_HOURS)
+    }
+
+    return jwt.encode(
+        payload,
+        SECRET_KEY,
+        algorithm="HS256"
+    )
+
+
+def get_current_role(user_id):
+    return load_users().get("users", {}).get(user_id, {}).get("role", "user")
+
+
+def record_admin_audit(admin_user, action, application, owner, result):
+    audit_file = "admin_audit.json"
+    try:
+        with open(audit_file, "r") as file:
+            audit = json.load(file)
+    except FileNotFoundError:
+        audit = {"events": []}
+    audit["events"].insert(0, {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "admin_user": admin_user,
+        "action": action,
+        "application": application,
+        "owner": owner,
+        "result": result,
+    })
+    audit["events"] = audit["events"][:500]
+    with open(audit_file, "w") as file:
+        json.dump(audit, file, indent=2)
+
+
+security = HTTPBearer()
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security)
+):
+    token = credentials.credentials
+
+    try:
+        payload = jwt.decode(
+            token,
+            SECRET_KEY,
+            algorithms=["HS256"]
+        )
+
+        return payload["user_id"]
+
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(
+            status_code=401,
+            detail="Token expired"
+        )
+
+    except jwt.InvalidTokenError:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid token"
+        )
+
+
+
+def require_admin(current_user: str = Depends(get_current_user)):
+    if get_current_role(current_user) != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return current_user
+
+def get_user_application(current_user, application):
+
+    try:
+        with open("desired_state.json", "r") as file:
+            desired_state = json.load(file)
+
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=404,
+            detail="Application not found"
+        )
+
+    user_data = desired_state.get("users", {}).get(current_user)
+
+    if not user_data:
+        raise HTTPException(
+            status_code=404,
+            detail="Application not found"
+        )
+
+    applications = user_data.get("applications", {})
+
+    if application not in applications:
+        raise HTTPException(
+            status_code=404,
+            detail="Application not found"
+        )
+
+    return applications[application]
+
+@app.post("/auth/register")
+async def register(request: Request):
+
+    payload = await request.json()
+
+    username = payload.get("username")
+    password = payload.get("password")
+
+    if not username or not password:
+        return {
+            "status": "error",
+            "message": "Username and password are required"
+        }
+
+    users = load_users()
+
+    if username in users["users"]:
+        return {
+            "status": "error",
+            "message": "User already exists"
+        }
+
+    users["users"][username] = {
+        "user_id": username,
+        "username": username,
+        "password_hash": hash_password(password),
+        "role": "user"
+    }
+
+    save_users(users)
+
+    return {
+        "status": "success",
+        "message": "User registered successfully",
+        "user_id": username
+    }
+
+@app.post("/auth/login")
+async def login(request: Request):
+
+    payload = await request.json()
+
+    username = payload.get("username")
+    password = payload.get("password")
+
+    if not username or not password:
+        return {
+            "status": "error",
+            "message": "Username and password are required"
+        }
+
+    users = load_users()
+
+    user = users["users"].get(username)
+
+    if not user:
+        return {
+            "status": "error",
+            "message": "Invalid username or password"
+        }
+
+    if user["password_hash"] != hash_password(password):
+        return {
+            "status": "error",
+            "message": "Invalid username or password"
+        }
+
+    token = create_token(username)
+    role = user.get("role", "user")
+
+    return {
+        "status": "success",
+        "message": "Login successful",
+        "user_id": username,
+        "role": role,
+        "token": token
+    }
+
 docker_client = docker.from_env()
+
+def dashboard_file(filename, media_type=None):
+    """Serve dashboard assets regardless of the controller's launch directory."""
+    path = os.path.join(PROJECT_ROOT, "dashboard", filename)
+    return FileResponse(path, media_type=media_type)
 
 @app.get("/dashboard")
 def dashboard():
-    return FileResponse("../dashboard/index.html")
+    return dashboard_file("index.html")
+
+@app.get("/login")
+def login_page():
+    return dashboard_file("login.html")
+
+@app.get("/register")
+def register_page():
+    return dashboard_file("register.html")
+
+@app.get("/auth.css")
+def auth_stylesheet():
+    return dashboard_file("auth.css", media_type="text/css")
+
+@app.get("/admin")
+def admin_dashboard():
+    return dashboard_file("admin.html")
+
+@app.get("/overview")
+def overview_page():
+    return dashboard_file("overview.html")
+
+@app.get("/architecture")
+def architecture_page():
+    return dashboard_file("architecture.html")
+
+@app.get("/security")
+def security_page():
+    return dashboard_file("security.html")
+
+@app.get("/pages.css")
+def presentation_stylesheet():
+    return dashboard_file("pages.css", media_type="text/css")
 
 def reconciliation_loop():
     while True:
@@ -79,9 +390,7 @@ def reconciliation_loop():
 
 @app.get("/")
 def home():
-    return {
-        "message": "Deployment Controller is running"
-    }
+    return dashboard_file("overview.html")
 
 
 @app.get("/health")
@@ -126,10 +435,15 @@ async def webhook(request: Request):
             }
 
     # Add/update only this application
-    desired_state["applications"][application] = {
-        "version": version,
-        "image": image
-    }
+    existing_config = desired_state["applications"].get(
+        application,
+        {}
+    )
+
+    existing_config["version"] = version
+    existing_config["image"] = image
+
+    desired_state["applications"][application] = existing_config
 
     with open("desired_state.json", "w") as file:
         json.dump(desired_state, file, indent=2)
@@ -139,6 +453,812 @@ async def webhook(request: Request):
         "application": application,
         "desired": desired_state["applications"][application]
     }
+
+def get_contract_path(work_dir):
+    """
+    Find the API contract inside the cloned repository.
+    """
+
+    possible_files = [
+        "api-contract.json",
+        "openapi.json",
+        "swagger.json"
+    ]
+
+    for filename in possible_files:
+        path = os.path.join(work_dir, filename)
+
+        if os.path.exists(path):
+            return path
+
+    return None
+
+
+def get_stored_contract_path(application):
+    """
+    Return the location where DeployHub stores
+    the last successfully deployed API contract.
+    """
+
+    contract_dir = os.path.join(
+        "api_contracts",
+        application
+    )
+
+    os.makedirs(contract_dir, exist_ok=True)
+
+    return os.path.join(
+        contract_dir,
+        "previous.json"
+    )
+
+
+def analyze_api_contract(application, new_contract_path):
+    """
+    Compare the new API contract against the
+    previously deployed contract.
+    """
+
+    result = {
+        "status": "skipped",
+        "breaking_changes": [],
+        "added_endpoints": [],
+        "message": ""
+    }
+
+    if not new_contract_path:
+        result["message"] = (
+            "No API contract found. "
+            "API compatibility analysis skipped."
+        )
+
+        return result
+
+    previous_contract_path = get_stored_contract_path(
+        application
+    )
+
+    # First deployment / first contract
+    if not os.path.exists(previous_contract_path):
+
+        result["status"] = "baseline"
+
+        result["message"] = (
+            "No previous API contract found. "
+            "Current contract will become the baseline."
+        )
+
+        return result
+
+    try:
+
+        with open(previous_contract_path, "r") as file:
+            old_contract = json.load(file)
+
+        with open(new_contract_path, "r") as file:
+            new_contract = json.load(file)
+
+        analysis = analyze_changes(
+            old_contract,
+            new_contract
+        )
+
+        result.update(analysis)
+
+        if analysis["breaking_changes"]:
+
+            result["status"] = "breaking"
+
+            result["message"] = (
+                "Breaking API changes detected. "
+                "Deployment blocked."
+            )
+
+        else:
+
+            result["status"] = "compatible"
+
+            result["message"] = (
+                "No breaking API changes detected."
+            )
+
+        return result
+
+    except Exception as e:
+
+        result["status"] = "error"
+
+        result["message"] = (
+            f"API contract analysis failed: {str(e)}"
+        )
+
+        return result
+
+
+def store_api_contract(
+    application,
+    contract_path
+):
+    """
+    Store the API contract only after
+    successful deployment.
+    """
+
+    if not contract_path:
+        return
+
+    destination = get_stored_contract_path(
+        application
+    )
+
+    shutil.copy2(
+        contract_path,
+        destination
+    )
+
+@app.post("/deploy-repository")
+async def deploy_repository(
+    request: Request,
+    current_user: str = Depends(get_current_user)
+):
+    payload = await request.json()
+
+    try:
+        deployment_id = str(uuid.UUID(str(payload.get("deployment_id"))))
+    except (ValueError, TypeError, AttributeError):
+        deployment_id = str(uuid.uuid4())
+
+    return await run_in_threadpool(
+        run_deployment_with_context,
+        payload,
+        current_user,
+        deployment_id
+    )
+
+
+def run_deployment_with_context(payload, current_user, deployment_id):
+    user_token = DEPLOYMENT_USER.set(current_user)
+    deployment_token = DEPLOYMENT_ID.set(deployment_id)
+    application = payload.get("application") or "new application"
+    try:
+        result = deploy_repository_sync(payload, current_user)
+        result.setdefault("deployment_id", deployment_id)
+        record_log(
+            application,
+            "deployment_finished",
+            result.get("status", "error"),
+            result.get("message") or result.get("deployment", {}).get("reason") or "Deployment request finished"
+        )
+        return result
+    except Exception as error:
+        record_log(application, "deployment_finished", "error", str(error))
+        raise
+    finally:
+        DEPLOYMENT_ID.reset(deployment_token)
+        DEPLOYMENT_USER.reset(user_token)
+
+
+def deploy_repository_sync(payload, current_user):
+
+    user_id = current_user
+
+    repository = payload.get("repository")
+    branch = payload.get("branch", "main")
+    application = payload.get("application")
+    runtime = payload.get("runtime", "auto")
+    progress_application = application or "new application"
+
+    record_log(
+        progress_application,
+        "deploy_validation",
+        "started",
+        "Checking repository, branch, and application settings",
+        user_id=user_id
+    )
+
+    if not repository or not application:
+        record_log(progress_application, "deploy_validation", "failed", "Repository and application name are required", user_id=user_id)
+        return {
+            "status": "error",
+            "message": "Repository and application name are required"
+        }
+
+    # Basic GitHub repository validation
+    if not re.match(
+        r"^https://github\.com/[^/]+/[^/]+(\.git)?$",
+        repository.rstrip("/")
+    ):
+        record_log(application, "deploy_validation", "failed", "Only public GitHub repository URLs are supported", user_id=user_id)
+        return {
+            "status": "error",
+            "message": "Only public GitHub repository URLs are supported"
+        }
+
+    work_dir = tempfile.mkdtemp(
+        prefix="deployhub-"
+    )
+
+    try:
+
+        repo_url = repository.rstrip("/")
+
+        if repo_url.endswith(".git"):
+            repo_url = repo_url[:-4]
+
+        print(
+            f"DeployHub: cloning {repo_url} "
+            f"branch={branch}"
+        )
+
+        # Clone repository
+        record_log(application, "repository_clone", "started", f"Cloning {repo_url} ({branch})", user_id=user_id)
+        clone_result = subprocess.run(
+            [
+                "git",
+                "clone",
+                "--depth",
+                "1",
+                "--branch",
+                branch,
+                repository,
+                work_dir
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120
+        )
+
+        if clone_result.returncode != 0:
+
+            record_log(application, "repository_clone", "failed", clone_result.stderr[-1000:] or "Repository clone failed", user_id=user_id)
+
+            return {
+                "status": "error",
+                "message": "Unable to clone repository",
+                "details": clone_result.stderr[-1000:]
+            }
+
+        record_log(application, "repository_clone", "success", "Repository cloned successfully", user_id=user_id)
+        record_log(application, "deploy_validation", "success", "Deployment settings are valid", user_id=user_id)
+
+
+        # -------------------------------------------------
+        # Automatic runtime detection
+        # -------------------------------------------------
+
+        record_log(application, "runtime_detection", "started", "Inspecting project files to select Python or Node.js", user_id=user_id)
+
+        files = set(
+            os.listdir(work_dir)
+        )
+
+        detected_runtime = runtime
+
+        if runtime == "auto":
+
+            if (
+                "package.json" in files
+                or "package-lock.json" in files
+            ):
+                detected_runtime = "node"
+
+            elif (
+                "requirements.txt" in files
+                or "pyproject.toml" in files
+                or "Pipfile" in files
+            ):
+                detected_runtime = "python"
+
+            else:
+
+                record_log(application, "runtime_detection", "failed", "Could not detect a Python or Node.js runtime", user_id=user_id)
+
+                return {
+                    "status": "error",
+                    "message":
+                        "Unable to automatically detect "
+                        "Python or Node.js application"
+                }
+
+        if detected_runtime not in ("python", "node"):
+            record_log(application, "runtime_detection", "failed", f"Unsupported runtime: {detected_runtime}", user_id=user_id)
+            return {
+                "status": "error",
+                "message": f"Unsupported runtime: {detected_runtime}"
+            }
+
+        record_log(application, "runtime_detection", "success", f"Using {detected_runtime} runtime", user_id=user_id)
+
+
+        # -------------------------------------------------
+        # Python application
+        # -------------------------------------------------
+
+        if detected_runtime == "python":
+
+            if "requirements.txt" not in files:
+
+                # Create minimal requirements file
+                requirements = ""
+
+                if "fastapi" in files:
+                    requirements += "fastapi\n"
+
+                if "flask" in files:
+                    requirements += "flask\n"
+
+                if requirements:
+                    with open(
+                        os.path.join(
+                            work_dir,
+                            "requirements.txt"
+                        ),
+                        "w"
+                    ) as file:
+                        file.write(requirements)
+
+            entry_file = None
+
+            for candidate in [
+                "app.py",
+                "main.py",
+                "server.py"
+            ]:
+
+                if os.path.exists(
+                    os.path.join(
+                        work_dir,
+                        candidate
+                    )
+                ):
+                    entry_file = candidate
+                    break
+
+            if not entry_file:
+
+                record_log(application, "runtime_detection", "failed", "Python entry file not found", user_id=user_id)
+
+                return {
+                    "status": "error",
+                    "message":
+                        "Python entry file not found. "
+                        "Expected app.py, main.py or server.py"
+                }
+
+            dockerfile = f"""FROM python:3.12-slim
+
+WORKDIR /app
+
+COPY . .
+
+RUN pip install --no-cache-dir -r requirements.txt
+
+EXPOSE 8000
+
+CMD ["python", "{entry_file}"]
+"""
+
+        # -------------------------------------------------
+        # Node.js application
+        # -------------------------------------------------
+
+        elif detected_runtime == "node":
+
+            if "package.json" not in files:
+
+                record_log(application, "runtime_detection", "failed", "package.json not found for Node.js application", user_id=user_id)
+
+                return {
+                    "status": "error",
+                    "message":
+                        "package.json not found"
+                }
+
+            dockerfile = """FROM node:20-alpine
+
+WORKDIR /app
+
+COPY package*.json ./
+
+RUN npm install
+
+COPY . .
+
+EXPOSE 8000
+
+CMD ["npm", "start"]
+"""
+
+        else:
+
+            return {
+                "status": "error",
+                "message":
+                    f"Unsupported runtime: {detected_runtime}"
+            }
+
+
+        # -------------------------------------------------
+        # Generate Dockerfile automatically
+        # -------------------------------------------------
+
+        dockerfile_path = os.path.join(
+            work_dir,
+            "Dockerfile"
+        )
+
+        with open(
+            dockerfile_path,
+            "w"
+        ) as file:
+
+            file.write(dockerfile)
+
+        # --------------------------------------------------
+        # API COMPATIBILITY ANALYSIS
+        # --------------------------------------------------
+
+        api_contract_path = get_contract_path(
+            work_dir
+        )
+
+        record_log(application, "api_compatibility", "started", "Checking the application's API compatibility", user_id=user_id)
+        api_analysis = analyze_api_contract(
+            application,
+            api_contract_path
+        )
+
+        print(
+            "DeployHub: API analysis:",
+            api_analysis
+        )
+
+        # Block deployment if breaking API changes
+        # are detected.
+
+        if api_analysis["status"] == "breaking":
+
+            record_log(application, "api_compatibility", "blocked", "Breaking API changes were detected", user_id=user_id)
+
+            return {
+                "status": "blocked",
+                "message": (
+                    "Deployment blocked because "
+                    "breaking API changes were detected."
+                ),
+                "application": application,
+                "runtime": detected_runtime,
+                "api_analysis": api_analysis
+            }
+
+        # Do not deploy if analysis itself failed.
+        # This keeps the safety gate meaningful.
+
+        if api_analysis["status"] == "error":
+
+            record_log(application, "api_compatibility", "failed", "API compatibility analysis failed", user_id=user_id)
+
+            return {
+                "status": "blocked",
+                "message": (
+                    "Deployment blocked because "
+                    "API compatibility analysis failed."
+                ),
+                "application": application,
+                "runtime": detected_runtime,
+                "api_analysis": api_analysis
+            }
+
+        print(
+            "DeployHub: API compatibility check passed"
+        )
+
+        record_log(application, "api_compatibility", "success", "No breaking API changes detected", user_id=user_id)
+
+        # --------------------------------------------------
+        # DOCKER BUILD
+        # --------------------------------------------------
+
+        print(
+            "DeployHub: building Docker image"
+        )
+
+        print(
+            f"DeployHub: detected runtime "
+            f"{detected_runtime}"
+        )
+
+        print(
+            "DeployHub: building Docker image"
+        )
+
+
+        # Safe Docker image tag
+        safe_application = re.sub(
+            r"[^a-zA-Z0-9_.-]",
+            "-",
+            application.lower()
+        )
+
+        image_tag = (
+            f"deployhub/{safe_application}:latest"
+        )
+
+        record_log(application, "image_build", "started", f"Building container image {image_tag}", user_id=user_id)
+
+        # -------------------------------------------------
+        # Build Docker image
+        # -------------------------------------------------
+
+        build_command = ["docker", "build", "-t", image_tag, work_dir]
+        transient_registry_errors = (
+            "deadlineexceeded",
+            "i/o timeout",
+            "tls handshake timeout",
+            "temporary failure in name resolution",
+            "connection reset by peer",
+            "unexpected eof",
+        )
+        build_result = None
+
+        for attempt in range(2):
+            try:
+                build_result = subprocess.run(
+                    build_command,
+                    capture_output=True,
+                    text=True,
+                    timeout=600
+                )
+            except subprocess.TimeoutExpired:
+                details = "Docker build exceeded the 10-minute build limit."
+                record_log(application, "image_build", "failed", details, user_id=user_id)
+                return {
+                    "status": "error",
+                    "message": "Docker image build timed out",
+                    "details": details
+                }
+
+            if build_result.returncode == 0:
+                break
+
+            output = f"{build_result.stdout or ''}\n{build_result.stderr or ''}"
+            is_transient_registry_error = any(
+                marker.lower() in output.lower()
+                for marker in transient_registry_errors
+            )
+            if attempt == 0 and is_transient_registry_error:
+                record_log(
+                    application,
+                    "image_build",
+                    "retrying",
+                    "A transient registry/network error occurred; retrying the image build once.",
+                    user_id=user_id
+                )
+                time.sleep(2)
+                continue
+            break
+
+        if build_result.returncode != 0:
+            details = (build_result.stderr or build_result.stdout or "Docker image build failed")[-2000:]
+            record_log(application, "image_build", "failed", details, user_id=user_id)
+            return {
+                "status": "error",
+                "message": "Docker image build failed",
+                "details": details
+            }
+
+
+        print(
+            f"DeployHub: image built {image_tag}"
+        )
+
+        record_log(application, "image_build", "success", f"Container image {image_tag} is ready", user_id=user_id)
+
+
+        # -------------------------------------------------
+        # Find a free application port
+        # -------------------------------------------------
+
+        used_ports = set()
+
+        for container in docker_client.containers.list():
+
+            ports = container.attrs[
+                "NetworkSettings"
+            ].get("Ports", {})
+
+            binding = ports.get("8000/tcp")
+
+            if binding:
+
+                for item in binding:
+
+                    try:
+                        used_ports.add(
+                            int(item["HostPort"])
+                        )
+                    except Exception:
+                        pass
+
+
+        port = 8000
+
+        while port in used_ports:
+            port += 1
+
+
+        # -------------------------------------------------
+        # Deploy using existing deployment engine
+        # -------------------------------------------------
+
+        record_log(application, "container_deployment", "started", "Starting candidate container and running health checks", user_id=user_id)
+        result = deploy_container(
+            application,
+            image_tag,
+            config={
+                "port": port,
+                "environment": {
+                    "APP_ENV": "production",
+                    "APP_NAME": application
+                }
+            }
+        )
+
+
+        if result.get("status") != "healthy":
+
+            record_log(application, "container_deployment", "failed", result.get("reason") or "Container deployment failed", user_id=user_id)
+
+            return {
+                "status": "failed",
+                "message": result.get("reason") or f"Deployment ended with status: {result.get('status', 'unknown')}",
+                "application": application,
+                "runtime": detected_runtime,
+                "deployment": result
+            }
+
+        if result.get("status") == "healthy":
+            record_log(application, "container_deployment", "success", "Application is healthy and serving traffic", user_id=user_id)
+        else:
+            record_log(application, "container_deployment", "failed", result.get("reason") or "Deployment did not reach a healthy state", user_id=user_id)
+
+        # Store the API contract only after
+        # successful deployment.
+
+        if (
+            result.get("status") == "healthy"
+            and api_contract_path
+        ):
+
+            store_api_contract(
+                application,
+                api_contract_path
+            )
+
+            print(
+                "DeployHub: API contract stored"
+            )
+
+        # -------------------------------------------------
+        # Update desired state
+        # -------------------------------------------------
+
+        try:
+
+            with open(
+                "desired_state.json",
+                "r"
+            ) as file:
+
+                desired_state = json.load(file)
+
+        except FileNotFoundError:
+
+            desired_state = {
+                "applications": {}
+            }
+
+
+        if "users" not in desired_state:
+
+            desired_state = {
+                "users": {}
+            }
+
+        if user_id not in desired_state["users"]:
+
+            desired_state["users"][user_id] = {
+                "applications": {}
+            }
+
+
+        desired_state["users"][user_id]["applications"][
+            application
+        ] = {
+
+            "version": "latest",
+
+            "image": image_tag,
+
+            "port": port,
+
+            "environment": {
+                "APP_ENV": "production",
+                "APP_NAME": application
+            },
+
+            "repository": repository,
+
+            "branch": branch,
+
+            "runtime": detected_runtime
+        }
+
+
+        with open(
+            "desired_state.json",
+            "w"
+        ) as file:
+
+            json.dump(
+                desired_state,
+                file,
+                indent=2
+            )
+
+
+        return {
+
+            "status": "success",
+
+            "message":
+                "Application deployed successfully",
+
+            "application": application,
+
+            "repository": repository,
+
+            "branch": branch,
+
+            "runtime": detected_runtime,
+
+            "image": image_tag,
+
+            "port": port,
+
+            "url":
+                f"http://localhost:{port}",
+
+            "api_analysis": api_analysis,
+
+            "deployment": result
+        }
+
+
+    except subprocess.TimeoutExpired:
+
+        return {
+            "status": "error",
+            "message":
+                "Deployment operation timed out"
+        }
+
+
+    except Exception as e:
+
+        return {
+            "status": "error",
+            "message": str(e)
+        }
+
+
+    finally:
+
+        # Remove temporary cloned repository
+        shutil.rmtree(
+            work_dir,
+            ignore_errors=True
+        )
 
 def health_check(url, retries=10, delay=2):
     for attempt in range(retries):
@@ -158,58 +1278,97 @@ def health_check(url, retries=10, delay=2):
 
     return False
 
+def get_application_user_id(application):
+
+    try:
+        with open("desired_state.json", "r") as file:
+            desired_state = json.load(file)
+
+    except FileNotFoundError:
+        return None
+
+    users = desired_state.get("users", {})
+
+    for user_id, user_data in users.items():
+
+        applications = user_data.get("applications", {})
+
+        if application in applications:
+            return user_id
+
+    return None
+
 def record_release(
     application,
     version,
     image,
     status,
-    reason=None
+    reason=None,
+    user_id=None
 ):
     history_file = "deployment_history.json"
+    if user_id is None:
+        user_id = get_application_user_id(application) or DEPLOYMENT_USER.get()
 
     try:
         with open(history_file, "r") as file:
             history = json.load(file)
+
     except FileNotFoundError:
-        history = {"releases": []}
+        history = {
+            "releases": []
+        }
 
     release = {
+        "user_id": user_id,
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "application": application,
         "version": version,
         "image": image,
         "status": status,
         "reason": reason
     }
+    if DEPLOYMENT_ID.get():
+        release["deployment_id"] = DEPLOYMENT_ID.get()
 
     history["releases"].insert(0, release)
 
     with open(history_file, "w") as file:
         json.dump(history, file, indent=2)
 
-def record_log(application, event, status, message=None):
+def record_log(
+    application,
+    event,
+    status,
+    message=None,
+    user_id=None
+):
     log_file = "deployment_logs.json"
 
-    try:
-        with open(log_file, "r") as file:
-            logs = json.load(file)
-    except FileNotFoundError:
-        logs = {"logs": []}
+    if user_id is None:
+        user_id = get_application_user_id(application) or DEPLOYMENT_USER.get()
 
     log = {
+        "user_id": user_id,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "application": application,
         "event": event,
         "status": status,
         "message": message
     }
+    if DEPLOYMENT_ID.get():
+        log["deployment_id"] = DEPLOYMENT_ID.get()
 
-    logs["logs"].insert(0, log)
+    with LOG_LOCK:
+        try:
+            with open(log_file, "r") as file:
+                logs = json.load(file)
+        except FileNotFoundError:
+            logs = {"logs": []}
 
-    # Keep latest 100 events
-    logs["logs"] = logs["logs"][:100]
-
-    with open(log_file, "w") as file:
-        json.dump(logs, file, indent=2)
+        logs.setdefault("logs", []).insert(0, log)
+        with open(log_file, "w") as file:
+            json.dump(logs, file, indent=2)
 
 def get_application_port(application, config=None):
     if config and config.get("port"):
@@ -276,8 +1435,6 @@ def deploy_container(
         {}
     )
 
-    health_url = f"http://localhost:{port}/health"
-
     record_log(
         application,
         "deployment_started",
@@ -285,20 +1442,10 @@ def deploy_container(
         f"Deploying image {image}"
     )
 
-    # Remove existing container
-    try:
-        old_container = docker_client.containers.get(application)
+    # -------------------------------------------------
+    # 1. Make sure the new image is available
+    # -------------------------------------------------
 
-        print(f"Stopping old container: {application}")
-        old_container.stop()
-
-        print(f"Removing old container: {application}")
-        old_container.remove()
-
-    except docker.errors.NotFound:
-        print("No existing container found")
-
-    # Get Docker image
     try:
         docker_client.images.get(image)
 
@@ -322,54 +1469,376 @@ def deploy_container(
             f"Pulling image {image}"
         )
 
-        docker_client.images.pull(image)
+        try:
+            docker_client.images.pull(image)
 
-        record_log(
-            application,
-            "image_pull",
-            "success",
-            f"Successfully pulled {image}"
-        )
+            record_log(
+                application,
+                "image_pull",
+                "success",
+                f"Successfully pulled {image}"
+            )
 
-    # Start new container
-    print(f"Starting new container with image: {image}")
-    print(f"Using host port: {port}")
+        except Exception as e:
 
-    new_container = docker_client.containers.run(
-        image,
-        name=application,
-        ports={"8000/tcp": port},
-        environment=environment,
-        detach=True
-    )
+            record_log(
+                application,
+                "image_pull",
+                "failed",
+                str(e)
+            )
+
+            return {
+                "container": application,
+                "image": image,
+                "port": port,
+                "environment": environment,
+                "status": "failed",
+                "reason": f"Image pull failed: {str(e)}"
+            }
+
+    # -------------------------------------------------
+    # 2. Find existing container
+    # -------------------------------------------------
+
+    old_container = None
+
+    try:
+        old_container = docker_client.containers.get(application)
+
+    except docker.errors.NotFound:
+        old_container = None
+
+    # -------------------------------------------------
+    # 3. Start temporary candidate container
+    # -------------------------------------------------
+
+    candidate_name = f"{application}-candidate"
+
+    try:
+        old_candidate = docker_client.containers.get(candidate_name)
+        old_candidate.remove(force=True)
+
+    except docker.errors.NotFound:
+        pass
+
+    print(f"Starting candidate container: {candidate_name}")
 
     record_log(
         application,
-        "container_started",
-        "success",
-        f"Container started on port {port}"
+        "candidate_start",
+        "started",
+        f"Starting validation container {candidate_name}"
     )
 
-    # Health check
-    print("Checking application health...")
+    try:
+
+        candidate_container = docker_client.containers.run(
+            image,
+            name=candidate_name,
+            ports={"8000/tcp": None},
+            environment=environment,
+            detach=True
+        )
+
+    except Exception as e:
+
+        record_log(
+            application,
+            "candidate_start",
+            "failed",
+            str(e)
+        )
+
+        return {
+            "container": application,
+            "image": image,
+            "port": port,
+            "environment": environment,
+            "status": "failed",
+            "reason": f"Candidate container failed to start: {str(e)}"
+        }
+
+    record_log(
+        application,
+        "candidate_start",
+        "success",
+        "Validation container started"
+    )
+
+    # -------------------------------------------------
+    # 4. Find temporary host port
+    # -------------------------------------------------
+
+    candidate_container.reload()
+
+    candidate_ports = (
+        candidate_container.attrs["NetworkSettings"]
+        .get("Ports", {})
+    )
+
+    candidate_binding = candidate_ports.get("8000/tcp")
+
+    if not candidate_binding:
+
+        candidate_container.remove(force=True)
+
+        record_log(
+            application,
+            "candidate_port",
+            "failed",
+            "Could not determine candidate host port"
+        )
+
+        return {
+            "container": application,
+            "image": image,
+            "port": port,
+            "environment": environment,
+            "status": "failed",
+            "reason": "Candidate host port unavailable"
+        }
+
+    candidate_port = int(candidate_binding[0]["HostPort"])
+
+    candidate_health_url = (
+        f"http://localhost:{candidate_port}/health"
+    )
+
+    print(
+        f"Checking candidate health on port {candidate_port}"
+    )
 
     record_log(
         application,
         "health_check",
         "started",
-        f"Checking {health_url}"
+        f"Checking candidate on {candidate_health_url}"
     )
 
-    healthy = health_check(health_url)
+    candidate_healthy = health_check(
+        candidate_health_url
+    )
 
-    # New deployment is healthy
-    if healthy:
+    # -------------------------------------------------
+    # 5. Candidate failed
+    # -------------------------------------------------
+
+    if not candidate_healthy:
+
+        print("Candidate deployment failed health check")
+
+        record_log(
+            application,
+            "health_check",
+            "failed",
+            "Candidate deployment failed health check"
+        )
+
+        candidate_container.stop()
+        candidate_container.remove()
+
+        record_release(
+            application,
+            image.split(":")[-1],
+            image,
+            "failed",
+            "Candidate deployment failed health check"
+        )
+
+        record_log(
+            application,
+            "deployment_failed",
+            "failed",
+            "Existing healthy release preserved"
+        )
+
+        return {
+            "container": application,
+            "image": image,
+            "port": port,
+            "environment": environment,
+            "status": "failed",
+            "reason": "Health check failed; previous release preserved"
+        }
+
+    # -------------------------------------------------
+    # 6. Candidate is healthy
+    # -------------------------------------------------
+
+    record_log(
+        application,
+        "health_check",
+        "success",
+        "Candidate application is healthy"
+    )
+
+    print("Candidate is healthy")
+
+    # Candidate is only a validation container.
+    candidate_container.stop()
+    candidate_container.remove()
+
+    # -------------------------------------------------
+    # 7. Stop previous production container
+    # -------------------------------------------------
+
+    if old_container:
+
+        print(f"Stopping old container: {application}")
+
+        old_container.stop()
+
+        print(f"Removing old container: {application}")
+
+        old_container.remove()
+
+    # -------------------------------------------------
+    # 8. Start new production container
+    # -------------------------------------------------
+
+    print(
+        f"Starting production container with image: {image}"
+    )
+
+    print(
+        f"Using host port: {port}"
+    )
+
+    record_log(
+        application,
+        "container_started",
+        "started",
+        f"Starting production container {application}"
+    )
+
+    try:
+
+        new_container = docker_client.containers.run(
+            image,
+            name=application,
+            ports={"8000/tcp": port},
+            environment=environment,
+            detach=True
+        )
+
+    except Exception as e:
+
+        record_log(
+            application,
+            "container_started",
+            "failed",
+            str(e)
+        )
+
+        # -------------------------------------------------
+        # Attempt rollback
+        # -------------------------------------------------
+
+        if previous_image:
+
+            print(
+                f"Production start failed. Rolling back to: "
+                f"{previous_image}"
+            )
+
+            record_log(
+                application,
+                "rollback_started",
+                "started",
+                f"Rolling back to {previous_image}"
+            )
+
+            try:
+
+                rollback_container = docker_client.containers.run(
+                    previous_image,
+                    name=application,
+                    ports={"8000/tcp": previous_port},
+                    environment=previous_environment,
+                    detach=True
+                )
+
+                rollback_health_url = (
+                    f"http://localhost:{previous_port}/health"
+                )
+
+                rollback_healthy = health_check(
+                    rollback_health_url
+                )
+
+                if rollback_healthy:
+
+                    record_log(
+                        application,
+                        "rollback_completed",
+                        "success",
+                        f"Rollback successful to {previous_image}"
+                    )
+
+                    record_release(
+                        application,
+                        previous_image.split(":")[-1],
+                        previous_image,
+                        "rolled_back",
+                        "New deployment failed to start"
+                    )
+
+                    return {
+                        "container": rollback_container.name,
+                        "image": previous_image,
+                        "port": previous_port,
+                        "environment": previous_environment,
+                        "status": "rolled_back"
+                    }
+
+                rollback_container.stop()
+                rollback_container.remove()
+
+            except Exception as rollback_error:
+
+                record_log(
+                    application,
+                    "rollback_failed",
+                    "failed",
+                    str(rollback_error)
+                )
+
+        return {
+            "container": application,
+            "image": image,
+            "port": port,
+            "environment": environment,
+            "status": "failed",
+            "reason": str(e)
+        }
+
+    record_log(
+        application,
+        "container_started",
+        "success",
+        "Production container started"
+    )
+
+    # -------------------------------------------------
+    # 9. Final production health check
+    # -------------------------------------------------
+
+    health_url = f"http://localhost:{port}/health"
+
+    print("Checking production application health...")
+
+    final_healthy = health_check(
+        health_url
+    )
+
+    if final_healthy:
 
         record_log(
             application,
             "health_check",
             "success",
-            "Application is healthy"
+            "Production application is healthy"
         )
 
         record_log(
@@ -394,38 +1863,39 @@ def deploy_container(
             "status": "healthy"
         }
 
-    # New deployment failed
-    print("New deployment is unhealthy!")
+    # -------------------------------------------------
+    # 10. Final production health check failed
+    # -------------------------------------------------
+
+    print("Production deployment failed health check")
 
     record_log(
         application,
         "health_check",
         "failed",
-        "New deployment failed health check"
+        "Production deployment failed health check"
     )
 
     new_container.stop()
     new_container.remove()
-
-    record_log(
-        application,
-        "deployment_failed",
-        "failed",
-        "New deployment failed health check"
-    )
 
     record_release(
         application,
         image.split(":")[-1],
         image,
         "failed",
-        "New deployment failed health check"
+        "Production health check failed"
     )
 
-    # Rollback
+    # -------------------------------------------------
+    # 11. Rollback
+    # -------------------------------------------------
+
     if previous_image:
 
-        print(f"Rolling back to: {previous_image}")
+        print(
+            f"Rolling back to: {previous_image}"
+        )
 
         record_log(
             application,
@@ -434,56 +1904,67 @@ def deploy_container(
             f"Rolling back to {previous_image}"
         )
 
-        rollback_health_url = (
-            f"http://localhost:{previous_port}/health"
-        )
+        try:
 
-        rollback_container = docker_client.containers.run(
-            previous_image,
-            name=application,
-            ports={"8000/tcp": previous_port},
-            environment=previous_environment,
-            detach=True
-        )
+            rollback_container = docker_client.containers.run(
+                previous_image,
+                name=application,
+                ports={"8000/tcp": previous_port},
+                environment=previous_environment,
+                detach=True
+            )
 
-        rollback_healthy = health_check(
-            rollback_health_url
-        )
+            rollback_health_url = (
+                f"http://localhost:{previous_port}/health"
+            )
 
-        if rollback_healthy:
+            rollback_healthy = health_check(
+                rollback_health_url
+            )
+
+            if rollback_healthy:
+
+                record_log(
+                    application,
+                    "rollback_completed",
+                    "success",
+                    f"Rollback successful to {previous_image}"
+                )
+
+                record_release(
+                    application,
+                    previous_image.split(":")[-1],
+                    previous_image,
+                    "rolled_back",
+                    "New deployment failed health check"
+                )
+
+                return {
+                    "container": rollback_container.name,
+                    "image": previous_image,
+                    "port": previous_port,
+                    "environment": previous_environment,
+                    "status": "rolled_back"
+                }
 
             record_log(
                 application,
-                "rollback_completed",
-                "success",
-                f"Rollback successful to {previous_image}"
+                "rollback_failed",
+                "failed",
+                "Previous release also failed health check"
             )
 
-            record_release(
+            rollback_container.stop()
+            rollback_container.remove()
+
+        except Exception as rollback_error:
+
+            record_log(
                 application,
-                previous_image.split(":")[-1],
-                previous_image,
-                "rolled_back",
-                "New deployment failed health check"
+                "rollback_failed",
+                "failed",
+                str(rollback_error)
             )
-
-            return {
-                "container": rollback_container.name,
-                "image": previous_image,
-                "port": previous_port,
-                "environment": previous_environment,
-                "status": "rolled_back"
-            }
-
-        record_log(
-            application,
-            "rollback_failed",
-            "failed",
-            "Previous release also failed health check"
-        )
-
-        rollback_container.stop()
-        rollback_container.remove()
 
     return {
         "container": application,
@@ -500,17 +1981,117 @@ def deploy_test():
         "python-test-app:1.0"
     )
 
+@app.get("/reconcile/{application}")
+def reconcile(
+    application: str,
+    current_user: str = Depends(get_current_user)
+):
+    config = get_user_application(current_user, application)
+    desired_state = {
+        "users": {
+            current_user: {
+                "applications": {
+                    application: config
+                }
+            }
+        }
+    }
+    # ---------------------------------------------
+    # Support user-based desired state
+    # ---------------------------------------------
 
-@app.get("/reconcile")
-def reconcile():
-    with open("desired_state.json", "r") as file:
-        desired_state = json.load(file)
+    if "users" in desired_state:
 
-    # Support old single-app format
+        all_results = []
+
+        for user_id, user_data in desired_state["users"].items():
+
+            applications = user_data.get("applications", {})
+
+            for application, config in applications.items():
+
+                desired_image = config.get("image")
+
+                if not desired_image:
+                    continue
+
+                actual_image = None
+
+                try:
+                    container = docker_client.containers.get(
+                        application
+                    )
+
+                    if container.image.tags:
+                        actual_image = container.image.tags[0]
+
+                except docker.errors.NotFound:
+                    pass
+
+                # Application is not running
+                if actual_image is None:
+
+                    deployment = deploy_container(
+                        application,
+                        desired_image,
+                        config=config
+                    )
+
+                    all_results.append({
+                        "user_id": user_id,
+                        "application": application,
+                        "status": "deployed",
+                        "deployment": deployment
+                    })
+
+                # Already running desired image
+                elif desired_image == actual_image and container.status == "running":
+
+                    all_results.append({
+                        "user_id": user_id,
+                        "application": application,
+                        "status": "in_sync",
+                        "image": actual_image
+                    })
+
+                # Running different image
+                else:
+
+                    previous_config = get_container_config(
+                        container
+                    )
+
+                    deployment = deploy_container(
+                        application,
+                        desired_image,
+                        previous_image=actual_image,
+                        config=config,
+                        previous_config=previous_config
+                    )
+
+                    all_results.append({
+                        "user_id": user_id,
+                        "application": application,
+                        "status": "deployed",
+                        "previous_image": actual_image,
+                        "deployment": deployment
+                    })
+
+        return {
+            "status": "completed",
+            "applications": all_results
+        }
+
+    # ---------------------------------------------
+    # Existing old format support
+    # ---------------------------------------------
+
     if "applications" not in desired_state:
+
         application = desired_state.get("application")
 
         if application:
+
             desired_state = {
                 "applications": {
                     application: {
@@ -519,7 +2100,9 @@ def reconcile():
                     }
                 }
             }
+
         else:
+
             return {
                 "status": "error",
                 "message": "No applications found in desired state"
@@ -537,7 +2120,10 @@ def reconcile():
         actual_image = None
 
         try:
-            container = docker_client.containers.get(application)
+
+            container = docker_client.containers.get(
+                application
+            )
 
             if container.image.tags:
                 actual_image = container.image.tags[0]
@@ -551,7 +2137,7 @@ def reconcile():
             deployment = deploy_container(
                 application,
                 desired_image,
-                config= config
+                config=config
             )
 
             results.append({
@@ -561,7 +2147,7 @@ def reconcile():
             })
 
         # Already running desired image
-        elif desired_image == actual_image:
+        elif desired_image == actual_image and container.status == "running":
 
             results.append({
                 "application": application,
@@ -572,7 +2158,9 @@ def reconcile():
         # Running different image
         else:
 
-            previous_config = get_container_config(container)
+            previous_config = get_container_config(
+                container
+            )
 
             deployment = deploy_container(
                 application,
@@ -595,52 +2183,209 @@ def reconcile():
     }
 
 @app.post("/applications/{application}/stop")
-def stop_application(application: str):
+def stop_application(application: str, current_user: str = Depends(get_current_user)):
     try:
-        container = docker_client.containers.get(application)
+        get_user_application(current_user, application)
+
+        with open("desired_state.json", "r") as file:
+            desired_state = json.load(file)
+
+        # Check whether the application belongs to a user
+        user_id = None
+
+        if "users" in desired_state:
+
+            for current_user, user_data in desired_state["users"].items():
+
+                applications = user_data.get(
+                    "applications",
+                    {}
+                )
+
+                if application in applications:
+                    user_id = current_user
+                    break
+
+        # Existing old-format support
+        else:
+
+            if application in desired_state.get(
+                "applications",
+                {}
+            ):
+                user_id = "legacy-user"
+
+        if user_id is None:
+
+            return {
+                "application": application,
+                "status": "error",
+                "message": "Application not found"
+            }
+
+        container = docker_client.containers.get(
+            application
+        )
+
         container.stop()
+
+        record_log(
+            application,
+            "application_stopped",
+            "success",
+            "Application stopped by user",
+            user_id=user_id
+        )
 
         return {
             "application": application,
+            "user_id": user_id,
             "status": "stopped"
         }
 
     except docker.errors.NotFound:
+
         return {
             "application": application,
             "status": "error",
             "message": "Application container not found"
         }
 
-
-@app.post("/applications/{application}/start")
-def start_application(application: str):
-    try:
-        container = docker_client.containers.get(application)
-        container.start()
+    except Exception as e:
 
         return {
             "application": application,
+            "status": "error",
+            "message": str(e)
+        }
+
+@app.post("/applications/{application}/start")
+def start_application(
+    application: str,
+    current_user: str = Depends(get_current_user)
+):
+
+    try:
+        get_user_application(current_user, application)
+        with open("desired_state.json", "r") as file:
+            desired_state = json.load(file)
+
+        # Check whether the application belongs to a user
+        user_id = None
+
+        if "users" in desired_state:
+
+            for current_user, user_data in desired_state["users"].items():
+
+                applications = user_data.get(
+                    "applications",
+                    {}
+                )
+
+                if application in applications:
+                    user_id = current_user
+                    break
+
+        # Existing old-format support
+        else:
+
+            if application in desired_state.get(
+                "applications",
+                {}
+            ):
+                user_id = "legacy-user"
+
+        if user_id is None:
+
+            return {
+                "application": application,
+                "status": "error",
+                "message": "Application not found"
+            }
+
+        container = docker_client.containers.get(
+            application
+        )
+
+        container.start()
+
+        record_log(
+            application,
+            "application_started",
+            "success",
+            "Application started by user",
+            user_id=user_id
+        )
+
+        return {
+            "application": application,
+            "user_id": user_id,
             "status": "started"
         }
 
     except docker.errors.NotFound:
+
         return {
             "application": application,
             "status": "error",
             "message": "Application container not found"
         }
 
+    except Exception as e:
+
+        return {
+            "application": application,
+            "status": "error",
+            "message": str(e)
+        }
 
 @app.post("/applications/{application}/restart")
-def restart_application(application: str):
+def restart_application(
+    application: str,
+    current_user: str = Depends(get_current_user)
+):
+
     try:
+        get_user_application(current_user, application)
+
         with open("desired_state.json", "r") as file:
             desired_state = json.load(file)
 
-        config = desired_state.get("applications", {}).get(application)
+        # ---------------------------------------------
+        # Find application in user-based state
+        # ---------------------------------------------
+
+        config = None
+        user_id = None
+
+        if "users" in desired_state:
+
+            for current_user, user_data in desired_state["users"].items():
+
+                applications = user_data.get(
+                    "applications",
+                    {}
+                )
+
+                if application in applications:
+
+                    config = applications[application]
+                    user_id = current_user
+                    break
+
+        # ---------------------------------------------
+        # Support old format
+        # ---------------------------------------------
+
+        else:
+
+            config = desired_state.get(
+                "applications",
+                {}
+            ).get(application)
 
         if not config:
+
             return {
                 "application": application,
                 "status": "error",
@@ -650,13 +2395,16 @@ def restart_application(application: str):
         image = config.get("image")
 
         if not image:
+
             return {
                 "application": application,
                 "status": "error",
                 "message": "Application image not found"
             }
 
-        container = docker_client.containers.get(application)
+        container = docker_client.containers.get(
+            application
+        )
 
         container.stop()
         container.remove()
@@ -669,11 +2417,13 @@ def restart_application(application: str):
 
         return {
             "application": application,
+            "user_id": user_id,
             "status": "restarted",
             "deployment": deployment
         }
 
     except docker.errors.NotFound:
+
         return {
             "application": application,
             "status": "error",
@@ -681,6 +2431,7 @@ def restart_application(application: str):
         }
 
     except Exception as e:
+
         return {
             "application": application,
             "status": "error",
@@ -688,23 +2439,112 @@ def restart_application(application: str):
         }
 
 @app.delete("/applications/{application}")
-def delete_application(application: str):
-    try:
-        container = docker_client.containers.get(application)
+def delete_application(
+    application: str,
+    current_user: str = Depends(get_current_user)
+):
 
-        container.stop()
-        container.remove()
+    try:
+        get_user_application(current_user, application)
+
+        with open("desired_state.json", "r") as file:
+            desired_state = json.load(file)
+
+        user_id = None
+
+        # ---------------------------------------------
+        # Find application under a user
+        # ---------------------------------------------
+
+        if "users" in desired_state:
+
+            for current_user, user_data in desired_state["users"].items():
+
+                applications = user_data.get(
+                    "applications",
+                    {}
+                )
+
+                if application in applications:
+                    user_id = current_user
+                    break
+
+        # ---------------------------------------------
+        # Support old format
+        # ---------------------------------------------
+
+        else:
+
+            if application in desired_state.get(
+                "applications",
+                {}
+            ):
+                user_id = "legacy-user"
+
+        if user_id is None:
+
+            return {
+                "application": application,
+                "status": "error",
+                "message": "Application not found"
+            }
+
+        # ---------------------------------------------
+        # Remove Docker container
+        # ---------------------------------------------
+
+        try:
+
+            container = docker_client.containers.get(
+                application
+            )
+
+            container.stop()
+            container.remove()
+
+        except docker.errors.NotFound:
+            pass
+
+        # ---------------------------------------------
+        # Remove application from desired state
+        # ---------------------------------------------
+
+        if "users" in desired_state:
+
+            del desired_state["users"][user_id][
+                "applications"
+            ][application]
+
+        else:
+
+            del desired_state[
+                "applications"
+            ][application]
+
+        # ---------------------------------------------
+        # Save desired state
+        # ---------------------------------------------
+
+        with open("desired_state.json", "w") as file:
+
+            json.dump(
+                desired_state,
+                file,
+                indent=2
+            )
 
         return {
             "application": application,
+            "user_id": user_id,
             "status": "deleted"
         }
 
-    except docker.errors.NotFound:
+    except Exception as e:
+
         return {
             "application": application,
             "status": "error",
-            "message": "Application container not found"
+            "message": str(e)
         }
 
 @app.get("/docker-state")
@@ -725,109 +2565,294 @@ def docker_state():
     return {
         "running_containers": result
     }
-
 @app.get("/status")
-def status():
+def status(current_user: str = Depends(get_current_user)):
+
+    try:
+        with open("desired_state.json", "r") as file:
+            desired_state = json.load(file)
+
+    except FileNotFoundError:
+        desired_state = {}
+
+    results = []
+
+    # =============================================
+    # NEW USER-BASED FORMAT
+    # =============================================
+
+    if "users" in desired_state:
+
+        user_data = desired_state["users"].get(
+            current_user
+        )
+
+        if not user_data:
+            return {
+                "user_id": current_user,
+                "applications": []
+            }
+
+        applications = user_data.get(
+            "applications",
+            {}
+        )
+
+        for application, config in applications.items():
+
+            desired_image = config.get("image")
+            desired_version = config.get("version")
+
+            actual_image = None
+            container_status = "not_running"
+            health = "unknown"
+
+            try:
+
+                container = docker_client.containers.get(
+                    application
+                )
+
+                container_status = container.status
+
+                if container.image.tags:
+                    actual_image = container.image.tags[0]
+
+            except docker.errors.NotFound:
+                pass
+
+            if container_status == "running":
+
+                try:
+
+                    port = get_application_port(
+                        application,
+                        config
+                    )
+
+                    response = requests.get(
+                        f"http://localhost:{port}/health",
+                        timeout=2
+                    )
+
+                    if response.status_code == 200:
+
+                        data = response.json()
+
+                        health = data.get(
+                            "status",
+                            "unknown"
+                        )
+
+                except requests.exceptions.RequestException:
+
+                    health = "unhealthy"
+
+            results.append({
+
+                "user_id": current_user,
+
+                "application": application,
+
+                "desired_version":
+                    desired_version,
+
+                "desired_image":
+                    desired_image,
+
+                "actual_image":
+                    actual_image,
+
+                "container_status":
+                    container_status,
+
+                "health":
+                    health,
+
+                "url":
+                    f"http://localhost:{get_application_port(application, config)}",
+
+                "in_sync":
+                    (
+                        desired_image == actual_image
+                        and actual_image is not None
+                    )
+            })
+
+        return {
+            "user_id": current_user,
+            "applications": results
+        }
+
+    # =============================================
+    # OLD FORMAT
+    # =============================================
+
+    return {
+        "user_id": current_user,
+        "applications": []
+    }
+
+
+@app.get("/admin/applications")
+def admin_applications(admin_user: str = Depends(require_admin)):
     try:
         with open("desired_state.json", "r") as file:
             desired_state = json.load(file)
     except FileNotFoundError:
-        desired_state = {}
+        desired_state = {"users": {}}
 
-    # Support old single-app format
-    if "applications" not in desired_state:
-        application = desired_state.get("application")
-
-        if not application:
-            return {
-                "applications": []
-            }
-
-        desired_state = {
-            "applications": {
-                application: {
-                    "version": desired_state.get("version"),
-                    "image": desired_state.get("image")
-                }
-            }
-        }
-
-    results = []
-
-    for application, config in desired_state["applications"].items():
-
-        desired_image = config.get("image")
-        desired_version = config.get("version")
-
-        actual_image = None
-        container_status = "not_running"
-        health = "unknown"
-
-        try:
-            container = docker_client.containers.get(application)
-
-            container_status = container.status
-
-            if container.image.tags:
-                actual_image = container.image.tags[0]
-
-        except docker.errors.NotFound:
-            pass
-
-        if container_status == "running":
+    applications = []
+    for owner, user_data in desired_state.get("users", {}).items():
+        for name, config in user_data.get("applications", {}).items():
+            container_status = "not_running"
+            actual_image = None
+            health = "unknown"
             try:
-                port = get_application_port(application)
+                container = docker_client.containers.get(name)
+                container_status = container.status
+                actual_image = container.image.tags[0] if container.image.tags else None
+            except docker.errors.NotFound:
+                pass
+            if container_status == "running":
+                try:
+                    response = requests.get(
+                        f"http://localhost:{get_application_port(name, config)}/health", timeout=2
+                    )
+                    if response.status_code == 200:
+                        health = response.json().get("status", "unknown")
+                    else:
+                        health = "unhealthy"
+                except (requests.exceptions.RequestException, ValueError):
+                    health = "unhealthy"
+            applications.append({
+                "user_id": owner,
+                "application": name,
+                "status": container_status,
+                "health": health,
+                "version": config.get("version"),
+                "image": config.get("image"),
+                "actual_image": actual_image,
+            })
+    return {"applications": applications}
 
-                response = requests.get(
-                    f"http://localhost:{port}/health",
-                    timeout=2
-                )
 
-                if response.status_code == 200:
-                    data = response.json()
-                    health = data.get("status", "unknown")
-
-            except requests.exceptions.RequestException:
-                health = "unhealthy"
-
-        results.append({
-            "application": application,
-            "desired_version": desired_version,
-            "desired_image": desired_image,
-            "actual_image": actual_image,
-            "container_status": container_status,
-            "health": health,
-            "in_sync": (
-                desired_image == actual_image
-                and actual_image is not None
-            )
-        })
-
-    return {
-        "applications": results
-    }
-
-@app.get("/logs")
-def get_logs():
+@app.post("/admin/applications/{application}/stop")
+def admin_stop_application(application: str, admin_user: str = Depends(require_admin)):
+    owner = None
     try:
-        with open("deployment_logs.json", "r") as file:
+        with open("desired_state.json", "r") as file:
+            desired_state = json.load(file)
+        for user_id, user_data in desired_state.get("users", {}).items():
+            if application in user_data.get("applications", {}):
+                owner = user_id
+                break
+        if owner is None:
+            record_admin_audit(admin_user, "stop", application, None, "not_found")
+            raise HTTPException(status_code=404, detail="Application not found")
+        container = docker_client.containers.get(application)
+        container.stop()
+        record_log(
+            application,
+            "application_stopped",
+            "success",
+            f"Application stopped by admin {admin_user}",
+            user_id=owner
+        )
+        record_admin_audit(admin_user, "stop", application, owner, "stopped")
+        return {"application": application, "user_id": owner, "status": "stopped"}
+    except docker.errors.NotFound:
+        record_admin_audit(admin_user, "stop", application, owner, "container_not_found")
+        raise HTTPException(status_code=404, detail="Application container not found")
+
+
+@app.get("/admin/audit")
+def admin_audit(admin_user: str = Depends(require_admin)):
+    try:
+        with open("admin_audit.json", "r") as file:
             return json.load(file)
     except FileNotFoundError:
-        return {"logs": []}
+        return {"events": []}
 
-@app.get("/history")
-def deployment_history():
-
+@app.get("/logs")
+def get_logs(
+    current_user: str = Depends(get_current_user)
+):
     try:
-        with open("deployment_history.json", "r") as file:
-            history = json.load(file)
+        with LOG_LOCK:
+            with open("deployment_logs.json", "r") as file:
+                data = json.load(file)
 
-    except FileNotFoundError:
-        history = {
-            "releases": []
+        logs = data.get("logs", [])
+
+        user_logs = [
+            log for log in logs
+            if log.get("user_id") == current_user
+        ]
+
+        return {
+            "logs": user_logs
         }
 
-    return history
+    except FileNotFoundError:
+        return {
+            "logs": []
+        }
+
+
+@app.get("/deployments/{deployment_id}/progress")
+def deployment_progress(
+    deployment_id: str,
+    current_user: str = Depends(get_current_user)
+):
+    try:
+        with LOG_LOCK:
+            with open("deployment_logs.json", "r") as file:
+                all_logs = json.load(file).get("logs", [])
+    except FileNotFoundError:
+        all_logs = []
+
+    events = [
+        log for log in all_logs
+        if log.get("user_id") == current_user
+        and log.get("deployment_id") == deployment_id
+    ]
+    # Logs are stored newest-first; the progress renderer consumes chronological events.
+    events.reverse()
+    finished = next(
+        (event for event in reversed(events) if event.get("event") == "deployment_finished"),
+        None
+    )
+    return {
+        "deployment_id": deployment_id,
+        "events": events,
+        "complete": finished is not None,
+        "result": finished.get("status") if finished else None
+    }
+
+@app.get("/history")
+def history(
+    current_user: str = Depends(get_current_user)
+):
+    try:
+        with open("deployment_history.json", "r") as file:
+            data = json.load(file)
+
+        releases = data.get("releases", [])
+
+        user_releases = [
+            release for release in releases
+            if release.get("user_id") == current_user
+        ]
+
+        return {
+            "releases": user_releases
+        }
+
+    except FileNotFoundError:
+        return {
+            "releases": []
+        }
 
 reconciler_thread = threading.Thread(
     target=reconciliation_loop,

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#182c54">
+  <title>Sign in · DeployHub</title>
+  <link rel="stylesheet" href="/auth.css">
+</head>
+<body>
+  <main class="auth-shell">
+    <aside class="brand-panel">
+      <div class="brand-logo">Deploy<span>Hub</span></div>
+      <div class="brand-copy">
+        <div class="eyebrow">Your infrastructure, in focus</div>
+        <h1>Ship with<br>confidence.</h1>
+        <p>One calm place to deploy, monitor, and manage every application you run.</p>
+      </div>
+      <div class="brand-foot">Self-hosted deployment control plane</div>
+    </aside>
+    <section class="form-panel">
+      <div class="form-content">
+        <h2>Welcome back</h2>
+        <p class="form-intro">Sign in to continue to your DeployHub workspace.</p>
+        <form id="loginForm" autocomplete="on">
+          <label for="username">Username</label>
+          <input id="username" name="username" type="text" autocomplete="username" placeholder="Your username" required>
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Your password" required>
+          <button class="primary" type="submit">Sign in</button>
+        </form>
+        <div id="message" role="status" aria-live="polite"></div>
+        <p class="auth-switch">New to DeployHub? <a href="/register">Create an account</a></p>
+      </div>
+    </section>
+  </main>
+<script>
+document.getElementById('loginForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector('button[type="submit"]');
+  const message = document.getElementById('message');
+  button.disabled = true;
+  button.textContent = 'Signing in…';
+  message.textContent = '';
+  try {
+    const response = await fetch('/auth/login', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({username: document.getElementById('username').value.trim(), password: document.getElementById('password').value})
+    });
+    const data = await response.json();
+    if (data.status !== 'success') throw new Error(data.message || 'Unable to sign in. Check your details and try again.');
+    localStorage.setItem('deployhub-token', data.token);
+    localStorage.setItem('deployhub-role', data.role || 'user');
+    location.href = data.role === 'admin' ? '/admin' : '/dashboard';
+  } catch (error) {
+    message.textContent = error.message || 'Unable to reach DeployHub. Try again.';
+    button.disabled = false;
+    button.textContent = 'Sign in';
+  }
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f3f6fc"><title>DeployHub · Security and roles</title><link rel="stylesheet" href="/pages.css"></head>
+<body>
+<header class="topbar"><a class="brand" href="/overview">Deploy<span>Hub</span></a><nav class="nav" aria-label="Main navigation"><a href="/overview">Overview</a><a href="/architecture">Architecture</a><a href="/security" aria-current="page">Security</a><a id="accountLink" href="/login">Sign in</a></nav></header>
+<main class="wrap"><section class="hero"><div class="eyebrow">Access and operations</div><h1>Clear roles. Accountable controls.</h1><p>DeployHub separates everyday application management from platform-wide administrative actions, then records privileged actions for review.</p><div class="actions"><a id="dashboardCta" class="btn primary" href="/login">Sign in to DeployHub</a><a class="btn" href="/architecture">See deployment flow</a></div></section>
+<section class="section"><div class="section-head"><h2>Two roles, distinct responsibilities</h2><p>Role checks are applied by the controller API, so hiding a dashboard control is not the security boundary.</p></div><div class="grid"><article class="card"><div class="icon">U</div><h3>Standard user</h3><p>Registers and signs in, deploys applications, and views or manages applications within their own account.</p></article><article class="card"><div class="icon">A</div><h3>Administrator</h3><p>Views applications across users, can stop an application when intervention is needed, and reviews administrative audit records.</p></article><article class="card"><div class="icon">✓</div><h3>Server-side checks</h3><p>Protected admin routes verify the authenticated role on the controller before returning data or performing a stop action.</p></article></div></section>
+<section class="section"><div class="section-head"><h2>Operational safeguards</h2><p>What the platform surfaces during normal operations.</p></div><div class="check-list"><article class="check"><span class="check-mark">✓</span><div><strong>Signed-in API requests</strong><p>Dashboard requests use the current authentication token.</p></div></article><article class="check"><span class="check-mark">✓</span><div><strong>Owner-scoped views</strong><p>Standard users see their own application data and deployment activity.</p></div></article><article class="check"><span class="check-mark">✓</span><div><strong>Admin audit trail</strong><p>Administrative stop actions include who acted, which app was targeted, and the result.</p></div></article><article class="check"><span class="check-mark">✓</span><div><strong>Compatibility gate</strong><p>When a contract is present, supported breaking API changes can stop a rollout before it replaces a healthy version.</p></div></article></div><div class="callout"><strong>Administrator setup:</strong> New registrations receive standard user access. Promote a trusted account using the project’s documented admin setup procedure.</div></section>
+<footer class="footer"><span>DeployHub · Security and roles</span><span><a href="/overview">Overview</a> · <a href="/architecture">Architecture</a></span></footer></main><script>
+(() => {
+  const token = localStorage.getItem('deployhub-token');
+  if (!token) return;
+
+  const role = localStorage.getItem('deployhub-role') || 'user';
+  const isAdmin = role === 'admin';
+  const dashboardCta = document.getElementById('dashboardCta');
+  dashboardCta.href = isAdmin ? '/admin' : '/dashboard';
+  dashboardCta.textContent = isAdmin ? 'Open admin dashboard' : 'Open your dashboard';
+
+  const accountLink = document.getElementById('accountLink');
+  accountLink.href = isAdmin ? '/admin' : '/dashboard';
+  accountLink.textContent = isAdmin ? 'Admin dashboard' : 'My dashboard';
+  document.getElementById('registerLink')?.remove();
+
+  const signOut = document.createElement('a');
+  signOut.href = '#sign-out';
+  signOut.textContent = 'Sign out';
+  signOut.addEventListener('click', event => {
+    event.preventDefault();
+    localStorage.removeItem('deployhub-token');
+    localStorage.removeItem('deployhub-role');
+    location.href = '/login';
+  });
+  document.querySelector('.nav').appendChild(signOut);
+})();
+</script>
+</body></html>
