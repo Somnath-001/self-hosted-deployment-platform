@@ -4091,6 +4091,13 @@ if (apiAnalysis.status === "compatible") {
                             )}`
                             : ""
                         }
+                        ${
+                            change.message
+                            ? `<br><small>${escapeHtml(
+                                change.message
+                            )}</small>`
+                            : ""
+                        }
                     </li>
                 `;
 

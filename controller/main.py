@@ -880,6 +880,7 @@ def analyze_api_contract(application, new_contract_path):
     result = {
         "status": "skipped",
         "breaking_changes": [],
+        "non_breaking_changes": [],
         "added_endpoints": [],
         "message": ""
     }
