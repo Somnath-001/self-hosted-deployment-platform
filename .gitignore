@@ -8,3 +8,14 @@ controller/__pycache__/
 controller/*.backup
 controller/deployment_history.json
 controller/deployment_logs.json
+
+controller/.secret_key
+
+# Live controller state: account hashes, audit trail, desired state and
+# API baselines stay on the machine running DeployHub.
+controller/users.json
+controller/admin_audit.json
+controller/desired_state.json
+controller/api_contracts/
+controller/*.tmp
+.pytest_cache/
