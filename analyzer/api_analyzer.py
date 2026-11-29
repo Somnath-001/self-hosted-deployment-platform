@@ -170,7 +170,14 @@ class Contract:
         self._collect(schema, "", True, flat, 0, ())
         return flat
 
-    def _merge_all_of(self, schema, seen):
+    def _merge_all_of(self, schema, seen, expanding=()):
+        # `expanding` holds the refs whose allOf is being merged right now,
+        # so schemas that include each other (A allOf [B], B allOf [A])
+        # stop instead of recursing forever.
+        if isinstance(schema, dict) and "$ref" in schema:
+            if schema["$ref"] in expanding:
+                return {}
+            expanding = expanding + (schema["$ref"],)
         schema = self.resolve(schema)
         if "allOf" not in schema:
             return schema
@@ -178,7 +185,7 @@ class Contract:
         properties = dict(merged.get("properties", {}))
         required = list(merged.get("required", []))
         for part in schema["allOf"]:
-            part = self._merge_all_of(part, seen)
+            part = self._merge_all_of(part, seen, expanding)
             properties.update(part.get("properties", {}))
             required.extend(part.get("required", []))
             merged.setdefault("type", part.get("type"))

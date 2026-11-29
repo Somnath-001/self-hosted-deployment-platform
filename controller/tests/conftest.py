@@ -9,6 +9,7 @@ users.json / desired_state.json / logs are never read or written.
 import hashlib
 import os
 import subprocess
+from datetime import datetime, timedelta
 import sys
 import threading
 from pathlib import Path
@@ -184,8 +185,10 @@ class FakeEngine:
         self.build_counter += 1
         self.image_meta[image_id] = {
             "labels": dict(labels or {}),
-            # Docker's Created is an RFC 3339 string; later sorts higher.
-            "created": f"2026-11-29T10:00:{self.build_counter:05d}Z",
+            # Docker's Created is RFC 3339; each build is one second later.
+            "created": (
+                datetime(2026, 11, 29, 10, 0, 0) + timedelta(seconds=self.build_counter)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
 
     def start_existing(self, name, image_ref, host_port, environment=None):

@@ -360,3 +360,19 @@ def test_undocumented_response_schema_is_not_treated_as_removed():
     result = changed(mutate)
     assert result["breaking_changes"] == []
     assert types(result, "non_breaking_changes") == ["response_schema_undocumented"]
+
+
+def test_mutually_recursive_all_of_is_analysed():
+    contract = {"openapi": "3.0.0", "paths": {"/x": {"post": {"requestBody": {"content": {
+        "application/json": {"schema": {"$ref": "#/components/schemas/A"}}}}}}},
+        "components": {"schemas": {
+            "A": {"allOf": [{"$ref": "#/components/schemas/B"},
+                            {"type": "object", "properties": {"a": {"type": "string"}}}]},
+            "B": {"allOf": [{"$ref": "#/components/schemas/A"},
+                            {"type": "object", "properties": {"b": {"type": "integer"}}}]}}}}
+    assert analyze_changes(contract, copy.deepcopy(contract))["breaking_changes"] == []
+
+    changed_contract = copy.deepcopy(contract)
+    changed_contract["components"]["schemas"]["B"]["allOf"][1]["properties"]["b"]["type"] = "string"
+    result = analyze_changes(contract, changed_contract)
+    assert [(c["type"], c["field"]) for c in result["breaking_changes"]] == [("changed_field_type", "b")]

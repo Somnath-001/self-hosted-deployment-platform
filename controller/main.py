@@ -322,10 +322,31 @@ def get_user_application(current_user, application):
 
     return applications[application]
 
+async def read_json_object(request):
+    """The request body as a dict, or None if it is not a JSON object."""
+    try:
+        payload = await request.json()
+    except ValueError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def bad_body_response():
+    return JSONResponse(
+        status_code=400,
+        content={
+            "status": "error",
+            "message": "Request body must be a JSON object"
+        }
+    )
+
+
 @app.post("/auth/register")
 async def register(request: Request):
 
-    payload = await request.json()
+    payload = await read_json_object(request)
+    if payload is None:
+        return bad_body_response()
 
     username = payload.get("username")
     password = payload.get("password")
@@ -391,7 +412,9 @@ async def register(request: Request):
 @app.post("/auth/login")
 async def login(request: Request):
 
-    payload = await request.json()
+    payload = await read_json_object(request)
+    if payload is None:
+        return bad_body_response()
 
     username = payload.get("username")
     password = payload.get("password")
@@ -921,15 +944,11 @@ def get_stored_contract_path(application):
     the last successfully deployed API contract.
     """
 
-    contract_dir = os.path.join(
-        "api_contracts",
-        application
-    )
-
-    os.makedirs(contract_dir, exist_ok=True)
-
+    # Only the path; the folder is created when a baseline is stored, so
+    # checks for apps that never stored one leave nothing behind.
     return os.path.join(
-        contract_dir,
+        "api_contracts",
+        application,
         "previous.json"
     )
 
@@ -1033,6 +1052,8 @@ def store_api_contract(
         application
     )
 
+    os.makedirs(os.path.dirname(destination), exist_ok=True)
+
     shutil.copy2(
         contract_path,
         destination
@@ -1043,7 +1064,9 @@ async def deploy_repository(
     request: Request,
     current_user: str = Depends(get_current_user)
 ):
-    payload = await request.json()
+    payload = await read_json_object(request)
+    if payload is None:
+        return bad_body_response()
 
     try:
         deployment_id = str(uuid.UUID(str(payload.get("deployment_id"))))
@@ -1322,6 +1345,32 @@ def protected_image_ids():
     return ids
 
 
+CREATED_PATTERN = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$"
+)
+
+
+def created_sort_key(created):
+    """Seconds since the epoch for Docker's "Created" value.
+
+    Docker reports RFC 3339 with up to nanosecond precision and trailing
+    zeros trimmed ("...:22.5Z", "...:22.51Z"), which does not sort
+    correctly as text. Unparseable values sort as oldest.
+    """
+    if isinstance(created, (int, float)):
+        return float(created)
+    match = CREATED_PATTERN.match(created or "")
+    if not match:
+        return 0.0
+    base, fraction, offset = match.groups()
+    offset = "+00:00" if offset == "Z" else offset
+    try:
+        seconds = datetime.fromisoformat(base + offset).timestamp()
+    except ValueError:
+        return 0.0
+    return seconds + (float("0." + fraction) if fraction else 0.0)
+
+
 def cleanup_application_images(application, keep=None):
     """Remove an application's old DeployHub-built images.
 
@@ -1337,7 +1386,7 @@ def cleanup_application_images(application, keep=None):
         images = docker_client.images.list(
             filters={"label": f"{IMAGE_APP_LABEL}={application}"}
         )
-        images.sort(key=lambda image: image.attrs.get("Created", ""), reverse=True)
+        images.sort(key=lambda image: created_sort_key(image.attrs.get("Created")), reverse=True)
         protected = protected_image_ids()
 
         removed = []
@@ -1519,7 +1568,12 @@ def deploy_reserved_repository(user_id, repository, branch, application, runtime
             ],
             capture_output=True,
             text=True,
-            timeout=120
+            timeout=120,
+            # Never ask for credentials: a private or misspelled repository
+            # must fail at once instead of prompting on the server's
+            # terminal until the timeout.
+            stdin=subprocess.DEVNULL,
+            env=git_environment()
         )
 
         if clone_result.returncode != 0:
@@ -2133,6 +2187,13 @@ def get_container_image_ref(container):
     if container.image.tags:
         return container.image.tags[0]
     return container.image.id
+
+def git_environment():
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+    return env
+
 
 def get_commit_sha(work_dir):
     try:
