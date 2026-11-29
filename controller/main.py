@@ -327,67 +327,189 @@ def security_page():
 def presentation_stylesheet():
     return dashboard_file("pages.css", media_type="text/css")
 
+RECONCILE_INTERVAL_SECONDS = int(os.environ.get("DEPLOYHUB_RECONCILE_INTERVAL", "30"))
+RECONCILE_MAX_BACKOFF_SECONDS = 900
+# application -> (consecutive failures, earliest next attempt as time.time())
+RECONCILE_BACKOFF = {}
+DESIRED_STATUSES = ("running", "stopped")
+
+
+def auto_reconcile_enabled():
+    return os.environ.get("DEPLOYHUB_AUTO_RECONCILE", "1") != "0"
+
+
 def reconciliation_loop():
     while True:
-        try:
-            with open("desired_state.json", "r") as file:
-                desired_state = json.load(file)
+        if auto_reconcile_enabled():
+            try:
+                reconcile_all_once()
+            except Exception as error:
+                print(f"Reconciliation error: {error}")
+        time.sleep(RECONCILE_INTERVAL_SECONDS)
 
-            # Support both old single-app and new multi-app formats
-            if "applications" in desired_state:
-                applications = desired_state["applications"]
+
+def reconcile_all_once(now=None):
+    """Bring every opted-in application to its desired state once.
+
+    Only applications with an explicit desired_status are reconciled
+    automatically. Entries written before desired_status existed are
+    left alone (they can still be reconciled through the API), so
+    enabling the loop never revives old, stopped applications.
+    An application whose reconciliation fails is retried with
+    exponential backoff instead of every interval.
+    """
+    now = time.time() if now is None else now
+
+    try:
+        with open("desired_state.json", "r") as file:
+            desired_state = json.load(file)
+    except FileNotFoundError:
+        return []
+
+    results = []
+
+    for user_id, user_data in desired_state.get("users", {}).items():
+        for application, config in user_data.get("applications", {}).items():
+
+            if config.get("desired_status") not in DESIRED_STATUSES:
+                continue
+
+            failures, retry_at = RECONCILE_BACKOFF.get(application, (0, 0))
+            if now < retry_at:
+                results.append({
+                    "user_id": user_id,
+                    "application": application,
+                    "status": "backoff",
+                    "retry_in_seconds": int(retry_at - now)
+                })
+                continue
+
+            # Skip apps that a deployment or another reconcile is changing.
+            if not reserve_application_name(application):
+                results.append({
+                    "user_id": user_id,
+                    "application": application,
+                    "status": "busy"
+                })
+                continue
+
+            try:
+                result = reconcile_application(user_id, application, config)
+            except Exception as error:
+                result = {
+                    "user_id": user_id,
+                    "application": application,
+                    "status": "failed",
+                    "reason": str(error)
+                }
+            finally:
+                release_application_name(application)
+
+            if result["status"] in ("failed", "rolled_back"):
+                failures += 1
+                delay = min(
+                    RECONCILE_INTERVAL_SECONDS * (2 ** failures),
+                    RECONCILE_MAX_BACKOFF_SECONDS
+                )
+                RECONCILE_BACKOFF[application] = (failures, now + delay)
+                record_log(
+                    application,
+                    "reconcile_failed",
+                    "failed",
+                    f"Automatic reconciliation failed ({failures} in a row); "
+                    f"next attempt in {delay} s",
+                    user_id=user_id
+                )
             else:
-                application = desired_state.get("application")
-                applications = {
-                    application: {
-                        "version": desired_state.get("version"),
-                        "image": desired_state.get("image")
-                    }
-                } if application else {}
+                RECONCILE_BACKOFF.pop(application, None)
 
-            for application, config in applications.items():
+            if result["status"] != "in_sync":
+                print(f"Reconciliation: {application} -> {result['status']}")
 
-                desired_image = config.get("image")
+            results.append(result)
 
-                if not desired_image:
-                    continue
+    return results
 
-                containers = docker_client.containers.list()
 
-                actual_image = None
+def reconcile_application(user_id, application, config):
+    """Make one application's container match its desired-state entry."""
+    desired_image = config.get("image")
+    base = {"user_id": user_id, "application": application}
 
-                for container in containers:
-                    if container.name == application:
-                        image_tags = container.image.tags
+    if not desired_image:
+        return {**base, "status": "skipped", "reason": "No desired image"}
 
-                        if image_tags:
-                            actual_image = image_tags[0]
+    desired_status = config.get("desired_status", "running")
+    container = find_container_by_name(application)
 
-                if actual_image != desired_image:
-                    print(
-                        f"Reconciliation: {application} "
-                        f"desired={desired_image}, "
-                        f"actual={actual_image}"
-                    )
+    if desired_status == "stopped":
+        if container is not None and container.status == "running":
+            container.stop()
+            record_log(
+                application,
+                "reconcile_stopped",
+                "success",
+                "Container was running but the desired status is stopped",
+                user_id=user_id
+            )
+            return {**base, "status": "stopped"}
+        return {**base, "status": "in_sync", "desired_status": "stopped"}
 
-                    deploy_container(
-                        application,
-                        desired_image,
-                        previous_image=actual_image
-                    )
+    if (
+        container is not None
+        and container.status == "running"
+        and desired_image in container.image.tags
+    ):
+        return {**base, "status": "in_sync", "image": desired_image}
 
-                else:
-                    print(
-                        f"Reconciliation: {application} is in sync"
-                    )
+    previous_image = None
+    previous_config = None
+    if container is not None:
+        previous_image = get_container_image_ref(container)
+        previous_config = get_container_config(container)
 
-        except FileNotFoundError:
-            print("No desired_state.json found")
+    deployment = deploy_container(
+        application,
+        desired_image,
+        previous_image=previous_image,
+        config=config,
+        previous_config=previous_config
+    )
 
-        except Exception as e:
-            print(f"Reconciliation error: {e}")
+    deployment_status = deployment.get("status")
+    if deployment_status == "healthy":
+        status = "deployed"
+    elif deployment_status == "rolled_back":
+        status = "rolled_back"
+    else:
+        status = "failed"
 
-        time.sleep(30)
+    result = {**base, "status": status, "deployment": deployment}
+    if previous_image:
+        result["previous_image"] = previous_image
+    return result
+
+
+def set_desired_status(user_id, application, status):
+    """Record whether the owner wants the application running or stopped."""
+    try:
+        with open("desired_state.json", "r") as file:
+            desired_state = json.load(file)
+    except FileNotFoundError:
+        return False
+
+    config = (
+        desired_state.get("users", {})
+        .get(user_id, {})
+        .get("applications", {})
+        .get(application)
+    )
+    if config is None:
+        return False
+
+    config["desired_status"] = status
+    write_json_atomically("desired_state.json", desired_state)
+    return True
 
 
 @app.get("/")
@@ -1464,7 +1586,9 @@ CMD ["npm", "start"]
 
             "branch": branch,
 
-            "runtime": detected_runtime
+            "runtime": detected_runtime,
+
+            "desired_status": "running"
         }
 
 
@@ -2349,199 +2473,24 @@ def reconcile(
     current_user: str = Depends(get_current_user)
 ):
     config = get_user_application(current_user, application)
-    desired_state = {
-        "users": {
-            current_user: {
-                "applications": {
-                    application: config
-                }
-            }
-        }
-    }
-    # ---------------------------------------------
-    # Support user-based desired state
-    # ---------------------------------------------
 
-    if "users" in desired_state:
-
-        all_results = []
-
-        for user_id, user_data in desired_state["users"].items():
-
-            applications = user_data.get("applications", {})
-
-            for application, config in applications.items():
-
-                desired_image = config.get("image")
-
-                if not desired_image:
-                    continue
-
-                actual_image = None
-
-                try:
-                    container = docker_client.containers.get(
-                        application
-                    )
-
-                    if container.image.tags:
-                        actual_image = container.image.tags[0]
-
-                except docker.errors.NotFound:
-                    pass
-
-                # Application is not running
-                if actual_image is None:
-
-                    deployment = deploy_container(
-                        application,
-                        desired_image,
-                        config=config
-                    )
-
-                    all_results.append({
-                        "user_id": user_id,
-                        "application": application,
-                        "status": "deployed",
-                        "deployment": deployment
-                    })
-
-                # Already running desired image
-                elif desired_image == actual_image and container.status == "running":
-
-                    all_results.append({
-                        "user_id": user_id,
-                        "application": application,
-                        "status": "in_sync",
-                        "image": actual_image
-                    })
-
-                # Running different image
-                else:
-
-                    previous_config = get_container_config(
-                        container
-                    )
-
-                    deployment = deploy_container(
-                        application,
-                        desired_image,
-                        previous_image=actual_image,
-                        config=config,
-                        previous_config=previous_config
-                    )
-
-                    all_results.append({
-                        "user_id": user_id,
-                        "application": application,
-                        "status": "deployed",
-                        "previous_image": actual_image,
-                        "deployment": deployment
-                    })
-
+    if not reserve_application_name(application):
         return {
-            "status": "completed",
-            "applications": all_results
+            "status": "error",
+            "message": f"A deployment of '{application}' is already in progress"
         }
 
-    # ---------------------------------------------
-    # Existing old format support
-    # ---------------------------------------------
+    try:
+        result = reconcile_application(current_user, application, config)
+    finally:
+        release_application_name(application)
 
-    if "applications" not in desired_state:
-
-        application = desired_state.get("application")
-
-        if application:
-
-            desired_state = {
-                "applications": {
-                    application: {
-                        "version": desired_state.get("version"),
-                        "image": desired_state.get("image")
-                    }
-                }
-            }
-
-        else:
-
-            return {
-                "status": "error",
-                "message": "No applications found in desired state"
-            }
-
-    results = []
-
-    for application, config in desired_state["applications"].items():
-
-        desired_image = config.get("image")
-
-        if not desired_image:
-            continue
-
-        actual_image = None
-
-        try:
-
-            container = docker_client.containers.get(
-                application
-            )
-
-            if container.image.tags:
-                actual_image = container.image.tags[0]
-
-        except docker.errors.NotFound:
-            pass
-
-        # Application is not running
-        if actual_image is None:
-
-            deployment = deploy_container(
-                application,
-                desired_image,
-                config=config
-            )
-
-            results.append({
-                "application": application,
-                "status": "deployed",
-                "deployment": deployment
-            })
-
-        # Already running desired image
-        elif desired_image == actual_image and container.status == "running":
-
-            results.append({
-                "application": application,
-                "status": "in_sync",
-                "image": actual_image
-            })
-
-        # Running different image
-        else:
-
-            previous_config = get_container_config(
-                container
-            )
-
-            deployment = deploy_container(
-                application,
-                desired_image,
-                previous_image=actual_image,
-                config=config,
-                previous_config=previous_config
-            )
-
-            results.append({
-                "application": application,
-                "status": "deployed",
-                "previous_image": actual_image,
-                "deployment": deployment
-            })
+    if result["status"] in ("deployed", "in_sync", "stopped"):
+        RECONCILE_BACKOFF.pop(application, None)
 
     return {
         "status": "completed",
-        "applications": results
+        "applications": [result]
     }
 
 @app.post("/applications/{application}/stop")
@@ -2584,6 +2533,10 @@ def stop_application(application: str, current_user: str = Depends(get_current_u
                 "status": "error",
                 "message": "Application not found"
             }
+
+        # Record the intent first so automatic reconciliation
+        # never restarts an application its owner stopped.
+        set_desired_status(user_id, application, "stopped")
 
         container = docker_client.containers.get(
             application
@@ -2664,6 +2617,10 @@ def start_application(
                 "status": "error",
                 "message": "Application not found"
             }
+
+        # If the container is missing, automatic reconciliation
+        # recreates it from the desired image.
+        set_desired_status(user_id, application, "running")
 
         container = docker_client.containers.get(
             application
@@ -2795,6 +2752,8 @@ def restart_application(
                 or f"Restart ended with status: {deployment.get('status')}",
                 "deployment": deployment
             }
+
+        set_desired_status(user_id, application, "running")
 
         return {
             "application": application,
@@ -3133,6 +3092,7 @@ def admin_stop_application(application: str, admin_user: str = Depends(require_a
         if owner is None:
             record_admin_audit(admin_user, "stop", application, None, "not_found")
             raise HTTPException(status_code=404, detail="Application not found")
+        set_desired_status(owner, application, "stopped")
         container = docker_client.containers.get(application)
         container.stop()
         record_log(
