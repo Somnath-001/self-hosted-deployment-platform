@@ -51,13 +51,26 @@ jobs:
           push: true
           tags: ghcr.io/somnath-001/python-test-app:${{ github.sha }}
 
+      # The controller only accepts webhook calls signed with the shared
+      # secret DEPLOYHUB_WEBHOOK_SECRET (HMAC-SHA256 of the exact body).
       - name: Notify deployment controller
+        env:
+          CONTROLLER_URL: ${{ secrets.CONTROLLER_URL }}
+          WEBHOOK_SECRET: ${{ secrets.DEPLOYHUB_WEBHOOK_SECRET }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
-          curl -X POST "${{ secrets.CONTROLLER_URL }}/webhook" \
+          if [ -z "$CONTROLLER_URL" ] || [ -z "$WEBHOOK_SECRET" ]; then
+            echo "CONTROLLER_URL or DEPLOYHUB_WEBHOOK_SECRET not set; skipping notification."
+            exit 0
+          fi
+          BODY=$(jq -cn \
+            --arg commit "$COMMIT_SHA" \
+            --arg image "ghcr.io/somnath-001/python-test-app:$COMMIT_SHA" \
+            '{event: "push", repository: "python-test-app", commit: $commit, image: $image}')
+          SIGNATURE=$(printf '%s' "$BODY" \
+            | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" \
+            | sed 's/^.* //')
+          curl -fsS -X POST "$CONTROLLER_URL/webhook" \
             -H "Content-Type: application/json" \
-            -d '{
-              "event": "push",
-              "repository": "python-test-app",
-              "commit": "${{ github.sha }}",
-              "image": "ghcr.io/somnath-001/python-test-app:${{ github.sha }}"
-            }'
+            -H "X-DeployHub-Signature: sha256=$SIGNATURE" \
+            --data "$BODY"

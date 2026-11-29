@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import re
 import hashlib
+import hmac
 import secrets
 import jwt
 import uuid
@@ -400,58 +401,133 @@ def health():
     }
 
 
+WEBHOOK_SIGNATURE_HEADER = "X-DeployHub-Signature"
+
+
+def verify_webhook_signature(body, signature_header):
+    """Check an HMAC-SHA256 signature of the raw request body.
+
+    The sender signs the exact bytes it sends with the shared secret in
+    DEPLOYHUB_WEBHOOK_SECRET and sends "sha256=<hex digest>" in the
+    X-DeployHub-Signature header. With no secret configured the webhook
+    is disabled rather than left open.
+    """
+    secret = os.environ.get("DEPLOYHUB_WEBHOOK_SECRET", "")
+
+    if not secret:
+        raise HTTPException(
+            status_code=503,
+            detail="Webhook disabled: DEPLOYHUB_WEBHOOK_SECRET is not set"
+        )
+
+    if not signature_header or not signature_header.startswith("sha256="):
+        raise HTTPException(status_code=401, detail="Missing webhook signature")
+
+    expected = hmac.new(
+        secret.encode("utf-8"),
+        body,
+        hashlib.sha256
+    ).hexdigest()
+
+    if not hmac.compare_digest(expected, signature_header[len("sha256="):]):
+        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+
+
+def write_json_atomically(path, data):
+    """Write JSON so a crash mid-write never leaves a truncated file."""
+    directory = os.path.dirname(os.path.abspath(path))
+    descriptor, temp_path = tempfile.mkstemp(dir=directory, suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "w") as file:
+            json.dump(data, file, indent=2)
+        os.replace(temp_path, path)
+    except BaseException:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        raise
+
+
 @app.post("/webhook")
 async def webhook(request: Request):
-    payload = await request.json()
+    body = await request.body()
+    verify_webhook_signature(
+        body,
+        request.headers.get(WEBHOOK_SIGNATURE_HEADER)
+    )
+
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Body must be JSON")
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Body must be a JSON object")
 
     application = payload.get("repository")
     version = payload.get("commit")
     image = payload.get("image")
 
-    if not application or not image:
-        return {
-            "message": "Invalid deployment payload",
-            "status": "error"
-        }
+    if (
+        not isinstance(application, str) or not application
+        or not isinstance(image, str) or not image
+        or (version is not None and not isinstance(version, str))
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid deployment payload: repository and image are required"
+        )
 
     try:
         with open("desired_state.json", "r") as file:
             desired_state = json.load(file)
     except FileNotFoundError:
-        desired_state = {"applications": {}}
+        desired_state = {"users": {}}
 
-    # Convert old single-app format to multi-app format
-    if "applications" not in desired_state:
-        old_application = desired_state.get("application")
+    # The webhook only moves an existing application to a new image.
+    # It never creates applications and never touches other entries,
+    # so a push can't add apps without an owner or erase other users'
+    # applications.
+    owner = None
+    target = None
 
-        desired_state = {
-            "applications": {}
-        }
+    if "users" in desired_state:
+        for user_id, user_data in desired_state["users"].items():
+            applications = user_data.get("applications", {})
+            if application in applications:
+                owner = user_id
+                target = applications[application]
+                break
+    elif application in desired_state.get("applications", {}):
+        owner = "legacy-user"
+        target = desired_state["applications"][application]
 
-        if old_application:
-            desired_state["applications"][old_application] = {
-                "version": desired_state.get("version"),
-                "image": desired_state.get("image")
-            }
+    if target is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Application {application} is not registered in DeployHub"
+        )
 
-    # Add/update only this application
-    existing_config = desired_state["applications"].get(
+    previous_image = target.get("image")
+    target["image"] = image
+    if version is not None:
+        target["version"] = version
+
+    write_json_atomically("desired_state.json", desired_state)
+
+    record_log(
         application,
-        {}
+        "webhook_update",
+        "success",
+        f"Desired image changed from {previous_image} to {image}",
+        user_id=owner
     )
 
-    existing_config["version"] = version
-    existing_config["image"] = image
-
-    desired_state["applications"][application] = existing_config
-
-    with open("desired_state.json", "w") as file:
-        json.dump(desired_state, file, indent=2)
-
     return {
+        "status": "success",
         "message": "Desired state updated",
         "application": application,
-        "desired": desired_state["applications"][application]
+        "user_id": owner,
+        "desired": target
     }
 
 def get_contract_path(work_dir):
@@ -721,6 +797,8 @@ def deploy_repository_sync(payload, current_user):
         record_log(application, "repository_clone", "success", "Repository cloned successfully", user_id=user_id)
         record_log(application, "deploy_validation", "success", "Deployment settings are valid", user_id=user_id)
 
+        commit_sha = get_commit_sha(work_dir)
+
 
         # -------------------------------------------------
         # Automatic runtime detection
@@ -980,8 +1058,11 @@ CMD ["npm", "start"]
             application.lower()
         )
 
+        # Every build gets its own tag so building a new release never
+        # overwrites the image the running (previous) release uses.
+        image_version = build_image_version(commit_sha)
         image_tag = (
-            f"deployhub/{safe_application}:latest"
+            f"deployhub/{safe_application}:{image_version}"
         )
 
         record_log(application, "image_build", "started", f"Building container image {image_tag}", user_id=user_id)
@@ -1091,17 +1172,31 @@ CMD ["npm", "start"]
         # Deploy using existing deployment engine
         # -------------------------------------------------
 
+        # Remember the release that is currently running so the
+        # deployment engine can restore it if the new one fails.
+        previous_image = None
+        previous_config = None
+
+        try:
+            running_container = docker_client.containers.get(application)
+            previous_image = get_container_image_ref(running_container)
+            previous_config = get_container_config(running_container)
+        except docker.errors.NotFound:
+            pass
+
         record_log(application, "container_deployment", "started", "Starting candidate container and running health checks", user_id=user_id)
         result = deploy_container(
             application,
             image_tag,
+            previous_image=previous_image,
             config={
                 "port": port,
                 "environment": {
                     "APP_ENV": "production",
                     "APP_NAME": application
                 }
-            }
+            },
+            previous_config=previous_config
         )
 
 
@@ -1176,7 +1271,9 @@ CMD ["npm", "start"]
             application
         ] = {
 
-            "version": "latest",
+            "version": image_version,
+
+            "commit": commit_sha,
 
             "image": image_tag,
 
@@ -1412,6 +1509,37 @@ def get_container_config(container):
         "port": port,
         "environment": environment
     }
+
+def get_container_image_ref(container):
+    """Reference that starts exactly the image this container runs.
+
+    Falls back to the image ID when the tag has been removed or moved
+    to a newer build, so rollback still targets the old image.
+    """
+    if container.image.tags:
+        return container.image.tags[0]
+    return container.image.id
+
+def get_commit_sha(work_dir):
+    try:
+        result = subprocess.run(
+            ["git", "-C", work_dir, "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=30
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
+
+def build_image_version(commit_sha):
+    """Unique, readable image tag: <commit>-<UTC build time>."""
+    build_time = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    if commit_sha:
+        return f"{commit_sha[:12]}-{build_time}"
+    return build_time
 
 def deploy_container(
     application,
@@ -1789,8 +1917,19 @@ def deploy_container(
                         "image": previous_image,
                         "port": previous_port,
                         "environment": previous_environment,
-                        "status": "rolled_back"
+                        "status": "rolled_back",
+                        "reason": (
+                            f"New release failed to start ({e}); "
+                            f"rolled back to {previous_image}"
+                        )
                     }
+
+                record_log(
+                    application,
+                    "rollback_failed",
+                    "failed",
+                    "Previous release also failed health check"
+                )
 
                 rollback_container.stop()
                 rollback_container.remove()
@@ -1810,7 +1949,14 @@ def deploy_container(
             "port": port,
             "environment": environment,
             "status": "failed",
-            "reason": str(e)
+            "reason": (
+                f"New release failed to start ({e}); "
+                + (
+                    f"rollback to {previous_image} also failed"
+                    if previous_image
+                    else "no previous release to restore"
+                )
+            )
         }
 
     record_log(
@@ -1944,7 +2090,11 @@ def deploy_container(
                     "image": previous_image,
                     "port": previous_port,
                     "environment": previous_environment,
-                    "status": "rolled_back"
+                    "status": "rolled_back",
+                    "reason": (
+                        "New release failed production health check; "
+                        f"rolled back to {previous_image}"
+                    )
                 }
 
             record_log(
@@ -1971,15 +2121,51 @@ def deploy_container(
         "image": image,
         "port": port,
         "environment": environment,
-        "status": "failed"
+        "status": "failed",
+        "reason": (
+            "New release failed production health check; "
+            + (
+                f"rollback to {previous_image} also failed"
+                if previous_image
+                else "no previous release to restore"
+            )
+        )
     }
 
 @app.post("/deploy-test")
-def deploy_test():
-    return deploy_container(
-        "python-test-app",
-        "python-test-app:1.0"
+def deploy_test(admin_user: str = Depends(require_admin)):
+    """Admin-only demo deploy of python-test-app:1.0.
+
+    It replaces the python-test-app container, so it keeps the running
+    image as the rollback target and is recorded in the admin audit.
+    """
+    application = "python-test-app"
+    previous_image = None
+    previous_config = None
+
+    try:
+        container = docker_client.containers.get(application)
+        previous_image = get_container_image_ref(container)
+        previous_config = get_container_config(container)
+    except docker.errors.NotFound:
+        pass
+
+    result = deploy_container(
+        application,
+        "python-test-app:1.0",
+        previous_image=previous_image,
+        previous_config=previous_config
     )
+
+    record_admin_audit(
+        admin_user,
+        "deploy_test",
+        application,
+        get_application_user_id(application),
+        result.get("status")
+    )
+
+    return result
 
 @app.get("/reconcile/{application}")
 def reconcile(
@@ -2402,18 +2588,37 @@ def restart_application(
                 "message": "Application image not found"
             }
 
-        container = docker_client.containers.get(
-            application
-        )
+        # Keep the current container running until a fresh candidate
+        # of the desired image has passed its health check;
+        # deploy_container only replaces it after that, and rolls back
+        # to it if the replacement fails.
+        previous_image = None
+        previous_config = None
 
-        container.stop()
-        container.remove()
+        try:
+            container = docker_client.containers.get(application)
+            previous_image = get_container_image_ref(container)
+            previous_config = get_container_config(container)
+        except docker.errors.NotFound:
+            pass
 
         deployment = deploy_container(
             application,
             image,
-            config=config
+            previous_image=previous_image,
+            config=config,
+            previous_config=previous_config
         )
+
+        if deployment.get("status") != "healthy":
+            return {
+                "application": application,
+                "user_id": user_id,
+                "status": "error",
+                "message": deployment.get("reason")
+                or f"Restart ended with status: {deployment.get('status')}",
+                "deployment": deployment
+            }
 
         return {
             "application": application,
@@ -2548,7 +2753,9 @@ def delete_application(
         }
 
 @app.get("/docker-state")
-def docker_state():
+def docker_state(admin_user: str = Depends(require_admin)):
+    # Lists every container on the host, not just DeployHub apps,
+    # so only admins may see it.
 
     containers = docker_client.containers.list()
 

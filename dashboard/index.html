@@ -3651,12 +3651,16 @@ async function restartApp(app) {
 
     try {
 
-        await api(
+        const result = await api(
             `/applications/${encodeURIComponent(app)}/restart`,
             { method: "POST" }
         );
 
         await refreshAll();
+
+        if (result.status !== "restarted") {
+            throw new Error(result.message || "Restart did not complete");
+        }
 
         alert("Application restarted successfully.");
 
