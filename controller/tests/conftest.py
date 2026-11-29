@@ -51,6 +51,8 @@ class FakeContainer:
     def __init__(self, engine, name, image_ref, host_port, environment):
         self.engine = engine
         self.name = name
+        engine.container_counter += 1
+        self.id = hashlib.sha256(f"{name}/{engine.container_counter}".encode()).hexdigest()
         self.image_ref = image_ref
         self.host_port = host_port
         self.status = "running"
@@ -93,10 +95,13 @@ class FakeContainers:
         self.engine = engine
 
     def get(self, name):
-        try:
+        # Like Docker: an exact name first, otherwise a unique ID prefix.
+        if name in self.engine.containers:
             return self.engine.containers[name]
-        except KeyError:
-            raise docker.errors.NotFound(f"No such container: {name}")
+        matches = [c for c in self.engine.containers.values() if c.id.startswith(name)]
+        if len(matches) == 1:
+            return matches[0]
+        raise docker.errors.NotFound(f"No such container: {name}")
 
     def list(self, all=False):
         return [c for c in self.engine.containers.values()
@@ -156,6 +161,7 @@ class FakeEngine:
         self.images = {}            # ref -> image id
         self.image_meta = {}        # image id -> {"labels", "created"}
         self.build_counter = 0
+        self.container_counter = 0
         self.containers = {}
         self.events = []
         self.next_ephemeral = 49000

@@ -11,6 +11,7 @@ if PROJECT_ROOT not in sys.path:
 from analyzer.api_analyzer import analyze_changes
 from fastapi.responses import FileResponse, JSONResponse
 import base64
+from contextlib import contextmanager
 from fastapi import FastAPI, Request
 import json
 import docker
@@ -207,9 +208,12 @@ def load_users():
         return {"users": {}}
 
 
+# Serialises every read-modify-write of users.json in this process.
+USERS_LOCK = threading.Lock()
+
+
 def save_users(users):
-    with open(USERS_FILE, "w") as file:
-        json.dump(users, file, indent=2)
+    write_json_atomically(USERS_FILE, users)
 
 
 def create_token(user_id):
@@ -350,22 +354,33 @@ async def register(request: Request):
             "message": f"Password must be at least {MIN_PASSWORD_LENGTH} characters"
         }
 
-    users = load_users()
-
-    if username in users["users"]:
+    if username in load_users()["users"]:
         return {
             "status": "error",
             "message": "User already exists"
         }
 
-    users["users"][username] = {
-        "user_id": username,
-        "username": username,
-        "password_hash": await run_in_threadpool(hash_password, password),
-        "role": "user"
-    }
+    # Hash outside the lock (it takes ~140 ms), then re-read and re-check
+    # under the lock so concurrent changes are neither lost nor doubled.
+    password_hash = await run_in_threadpool(hash_password, password)
 
-    save_users(users)
+    with USERS_LOCK:
+        users = load_users()
+
+        if username in users["users"]:
+            return {
+                "status": "error",
+                "message": "User already exists"
+            }
+
+        users["users"][username] = {
+            "user_id": username,
+            "username": username,
+            "password_hash": password_hash,
+            "role": "user"
+        }
+
+        save_users(users)
 
     return {
         "status": "success",
@@ -439,8 +454,16 @@ async def login(request: Request):
     # Upgrade old SHA-256 (or older scrypt) hashes now that we know the
     # password; the account keeps working with no reset needed.
     if needs_rehash:
-        user["password_hash"] = await run_in_threadpool(hash_password, password)
-        write_json_atomically(USERS_FILE, users)
+        old_hash = user.get("password_hash")
+        new_hash = await run_in_threadpool(hash_password, password)
+        # Re-read under the lock and change only this user's hash, and only
+        # if nobody changed it meanwhile; other accounts are untouched.
+        with USERS_LOCK:
+            current = load_users()
+            stored = current.get("users", {}).get(username)
+            if stored is not None and stored.get("password_hash") == old_hash:
+                stored["password_hash"] = new_hash
+                save_users(current)
 
     token = create_token(username)
     role = user.get("role", "user")
@@ -563,6 +586,17 @@ def reconcile_all_once(now=None):
                 continue
 
             try:
+                # The snapshot read above may be seconds old by now (each
+                # reconcile can take a while); act only on the current entry.
+                config = load_application_config(user_id, application)
+                if config is None or config.get("desired_status") not in DESIRED_STATUSES:
+                    results.append({
+                        "user_id": user_id,
+                        "application": application,
+                        "status": "skipped",
+                        "reason": "Desired state changed during this pass"
+                    })
+                    continue
                 result = reconcile_application(user_id, application, config)
             except Exception as error:
                 result = {
@@ -659,26 +693,35 @@ def reconcile_application(user_id, application, config):
     return result
 
 
-def set_desired_status(user_id, application, status):
-    """Record whether the owner wants the application running or stopped."""
+def load_application_config(user_id, application):
+    """Current desired-state entry for one user's app, or None."""
     try:
         with open("desired_state.json", "r") as file:
             desired_state = json.load(file)
     except FileNotFoundError:
-        return False
-
-    config = (
+        return None
+    return (
         desired_state.get("users", {})
         .get(user_id, {})
         .get("applications", {})
         .get(application)
     )
-    if config is None:
-        return False
 
-    config["desired_status"] = status
-    write_json_atomically("desired_state.json", desired_state)
-    return True
+
+def set_desired_status(user_id, application, status):
+    """Record whether the owner wants the application running or stopped."""
+    with editing_desired_state() as desired_state:
+        config = (
+            desired_state.get("users", {})
+            .get(user_id, {})
+            .get("applications", {})
+            .get(application)
+        )
+        if config is None:
+            raise LeaveDesiredStateUnchanged()
+        config["desired_status"] = status
+        return True
+    return False
 
 
 @app.get("/")
@@ -739,6 +782,32 @@ def write_json_atomically(path, data):
         raise
 
 
+# Serialises every read-modify-write of desired_state.json in this process.
+DESIRED_STATE_LOCK = threading.RLock()
+
+
+class LeaveDesiredStateUnchanged(Exception):
+    """Raise inside editing_desired_state() to skip the write."""
+
+
+@contextmanager
+def editing_desired_state():
+    """Load desired_state.json under a lock, let the caller change it,
+    then write it back atomically. The file is re-read inside the lock,
+    so changes made by other requests are never overwritten."""
+    with DESIRED_STATE_LOCK:
+        try:
+            with open("desired_state.json", "r") as file:
+                desired_state = json.load(file)
+        except FileNotFoundError:
+            desired_state = {}
+        try:
+            yield desired_state
+        except LeaveDesiredStateUnchanged:
+            return
+        write_json_atomically("desired_state.json", desired_state)
+
+
 @app.post("/webhook")
 async def webhook(request: Request):
     body = await request.body()
@@ -769,11 +838,31 @@ async def webhook(request: Request):
             detail="Invalid deployment payload: repository and image are required"
         )
 
-    try:
-        with open("desired_state.json", "r") as file:
-            desired_state = json.load(file)
-    except FileNotFoundError:
-        desired_state = {"users": {}}
+    with editing_desired_state() as desired_state:
+        owner, target, previous_image = update_webhook_target(
+            desired_state, application, image, version
+        )
+
+    record_log(
+        application,
+        "webhook_update",
+        "success",
+        f"Desired image changed from {previous_image} to {image}",
+        user_id=owner
+    )
+
+    return {
+        "status": "success",
+        "message": "Desired state updated",
+        "application": application,
+        "user_id": owner,
+        "desired": target
+    }
+
+
+def update_webhook_target(desired_state, application, image, version):
+    """Point an existing application's desired entry at a new image.
+    Raises HTTPException(404) (leaving the file unchanged) if unknown."""
 
     # The webhook only moves an existing application to a new image.
     # It never creates applications and never touches other entries,
@@ -804,23 +893,7 @@ async def webhook(request: Request):
     if version is not None:
         target["version"] = version
 
-    write_json_atomically("desired_state.json", desired_state)
-
-    record_log(
-        application,
-        "webhook_update",
-        "success",
-        f"Desired image changed from {previous_image} to {image}",
-        user_id=owner
-    )
-
-    return {
-        "status": "success",
-        "message": "Desired state updated",
-        "application": application,
-        "user_id": owner,
-        "desired": target
-    }
+    return owner, dict(target), previous_image
 
 def get_contract_path(work_dir):
     """
@@ -1030,13 +1103,26 @@ def validate_application_name(application):
     return None
 
 
+def get_container_by_name(name):
+    """Return the container with exactly this name.
+
+    docker_client.containers.get() also accepts a container ID prefix,
+    so an application named e.g. "54c0" could otherwise resolve to an
+    unrelated container whose ID starts with 54c0. Raises
+    docker.errors.NotFound unless the names match exactly.
+    """
+    container = docker_client.containers.get(name)
+    if container.name != name:
+        raise docker.errors.NotFound(f"No container named {name}")
+    return container
+
+
 def find_container_by_name(name):
-    """Exact-name lookup (containers.get also matches ID prefixes)."""
+    """Exact-name lookup; None when there is no such container."""
     try:
-        container = docker_client.containers.get(name)
+        return get_container_by_name(name)
     except docker.errors.NotFound:
         return None
-    return container if container.name == name else None
 
 
 def check_application_name_available(user_id, application):
@@ -1075,6 +1161,25 @@ def release_application_name(application):
     with DEPLOYMENTS_IN_PROGRESS_LOCK:
         DEPLOYMENTS_IN_PROGRESS.discard(application)
         DEPLOYMENT_PORTS.pop(application, None)
+
+
+@contextmanager
+def application_reservation(application):
+    """Hold the per-name reservation for a block; yields False if busy."""
+    acquired = reserve_application_name(application)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            release_application_name(application)
+
+
+def busy_response(application):
+    return {
+        "application": application,
+        "status": "error",
+        "message": f"Another operation on '{application}' is in progress; try again shortly"
+    }
 
 
 # Host ports handed out to applications, and ports picked by deployments
@@ -1707,7 +1812,7 @@ def deploy_reserved_repository(user_id, repository, branch, application, runtime
         previous_config = None
 
         try:
-            running_container = docker_client.containers.get(application)
+            running_container = get_container_by_name(application)
             previous_image = get_container_image_ref(running_container)
             previous_config = get_container_config(running_container)
         except docker.errors.NotFound:
@@ -1771,55 +1876,42 @@ def deploy_reserved_repository(user_id, repository, branch, application, runtime
         # Update desired state
         # -------------------------------------------------
 
-        try:
+        with editing_desired_state() as desired_state:
 
-            with open(
-                "desired_state.json",
-                "r"
-            ) as file:
+            # Add the user-based section without discarding anything already
+            # in the file (older files keep a top-level "applications" map).
+            desired_state.setdefault("users", {})
+            desired_state["users"].setdefault(user_id, {}).setdefault(
+                "applications", {}
+            )
 
-                desired_state = json.load(file)
+            desired_state["users"][user_id]["applications"][
+                application
+            ] = {
 
-        except FileNotFoundError:
+                "version": image_version,
 
-            desired_state = {}
+                "commit": commit_sha,
 
-        # Add the user-based section without discarding anything already
-        # in the file (older files keep a top-level "applications" map).
-        desired_state.setdefault("users", {})
-        desired_state["users"].setdefault(user_id, {}).setdefault(
-            "applications", {}
-        )
+                "image": image_tag,
 
+                "port": port,
 
-        desired_state["users"][user_id]["applications"][
-            application
-        ] = {
+                "environment": {
+                    "APP_ENV": "production",
+                    "APP_NAME": application
+                },
 
-            "version": image_version,
+                "repository": repository,
 
-            "commit": commit_sha,
+                "branch": branch,
 
-            "image": image_tag,
+                "runtime": detected_runtime,
 
-            "port": port,
-
-            "environment": {
-                "APP_ENV": "production",
-                "APP_NAME": application
-            },
-
-            "repository": repository,
-
-            "branch": branch,
-
-            "runtime": detected_runtime,
-
-            "desired_status": "running"
-        }
+                "desired_status": "running"
+            }
 
 
-        write_json_atomically("desired_state.json", desired_state)
 
         # After desired state names the new image, older builds beyond
         # the limit are no longer needed.
@@ -2159,7 +2251,7 @@ def deploy_container(
     old_container = None
 
     try:
-        old_container = docker_client.containers.get(application)
+        old_container = get_container_by_name(application)
 
     except docker.errors.NotFound:
         old_container = None
@@ -2171,7 +2263,7 @@ def deploy_container(
     candidate_name = f"{application}-candidate"
 
     try:
-        old_candidate = docker_client.containers.get(candidate_name)
+        old_candidate = get_container_by_name(candidate_name)
         old_candidate.remove(force=True)
 
     except docker.errors.NotFound:
@@ -2671,7 +2763,7 @@ def deploy_test(admin_user: str = Depends(require_admin)):
     previous_config = None
 
     try:
-        container = docker_client.containers.get(application)
+        container = get_container_by_name(application)
         previous_image = get_container_image_ref(container)
         previous_config = get_container_config(container)
     except docker.errors.NotFound:
@@ -2722,6 +2814,13 @@ def reconcile(
 
 @app.post("/applications/{application}/stop")
 def stop_application(application: str, current_user: str = Depends(get_current_user)):
+    with application_reservation(application) as acquired:
+        if not acquired:
+            return busy_response(application)
+        return stop_reserved_application(application, current_user)
+
+
+def stop_reserved_application(application, current_user):
     try:
         get_user_application(current_user, application)
 
@@ -2765,7 +2864,7 @@ def stop_application(application: str, current_user: str = Depends(get_current_u
         # never restarts an application its owner stopped.
         set_desired_status(user_id, application, "stopped")
 
-        container = docker_client.containers.get(
+        container = get_container_by_name(
             application
         )
 
@@ -2806,6 +2905,13 @@ def start_application(
     application: str,
     current_user: str = Depends(get_current_user)
 ):
+    with application_reservation(application) as acquired:
+        if not acquired:
+            return busy_response(application)
+        return start_reserved_application(application, current_user)
+
+
+def start_reserved_application(application, current_user):
 
     try:
         get_user_application(current_user, application)
@@ -2849,7 +2955,7 @@ def start_application(
         # recreates it from the desired image.
         set_desired_status(user_id, application, "running")
 
-        container = docker_client.containers.get(
+        container = get_container_by_name(
             application
         )
 
@@ -2890,6 +2996,13 @@ def restart_application(
     application: str,
     current_user: str = Depends(get_current_user)
 ):
+    with application_reservation(application) as acquired:
+        if not acquired:
+            return busy_response(application)
+        return restart_reserved_application(application, current_user)
+
+
+def restart_reserved_application(application, current_user):
 
     try:
         get_user_application(current_user, application)
@@ -2956,7 +3069,7 @@ def restart_application(
         previous_config = None
 
         try:
-            container = docker_client.containers.get(application)
+            container = get_container_by_name(application)
             previous_image = get_container_image_ref(container)
             previous_config = get_container_config(container)
         except docker.errors.NotFound:
@@ -3020,17 +3133,10 @@ def delete_application(
             "message": str(e)
         }
 
-    if not reserve_application_name(application):
-        return {
-            "application": application,
-            "status": "error",
-            "message": f"A deployment of '{application}' is in progress"
-        }
-
-    try:
+    with application_reservation(application) as acquired:
+        if not acquired:
+            return busy_response(application)
         return delete_reserved_application(application)
-    finally:
-        release_application_name(application)
 
 
 def delete_reserved_application(application):
@@ -3084,7 +3190,7 @@ def delete_reserved_application(application):
 
         try:
 
-            container = docker_client.containers.get(
+            container = get_container_by_name(
                 application
             )
 
@@ -3098,23 +3204,13 @@ def delete_reserved_application(application):
         # Remove application from desired state
         # ---------------------------------------------
 
-        if "users" in desired_state:
-
-            del desired_state["users"][user_id][
-                "applications"
-            ][application]
-
-        else:
-
-            del desired_state[
-                "applications"
-            ][application]
-
-        # ---------------------------------------------
-        # Save desired state
-        # ---------------------------------------------
-
-        write_json_atomically("desired_state.json", desired_state)
+        with editing_desired_state() as current:
+            if "users" in current:
+                current["users"].get(user_id, {}).get(
+                    "applications", {}
+                ).pop(application, None)
+            else:
+                current.get("applications", {}).pop(application, None)
 
         # Remove the app's images and API baseline, so a later app
         # with the same name starts fresh (and is not gated by the
@@ -3204,7 +3300,7 @@ def status(current_user: str = Depends(get_current_user)):
 
             try:
 
-                container = docker_client.containers.get(
+                container = get_container_by_name(
                     application
                 )
 
@@ -3304,7 +3400,7 @@ def admin_applications(admin_user: str = Depends(require_admin)):
             actual_image = None
             health = "unknown"
             try:
-                container = docker_client.containers.get(name)
+                container = get_container_by_name(name)
                 container_status = container.status
                 actual_image = container.image.tags[0] if container.image.tags else None
             except docker.errors.NotFound:
@@ -3334,6 +3430,16 @@ def admin_applications(admin_user: str = Depends(require_admin)):
 
 @app.post("/admin/applications/{application}/stop")
 def admin_stop_application(application: str, admin_user: str = Depends(require_admin)):
+    with application_reservation(application) as acquired:
+        if not acquired:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Another operation on '{application}' is in progress"
+            )
+        return admin_stop_reserved_application(application, admin_user)
+
+
+def admin_stop_reserved_application(application, admin_user):
     owner = None
     try:
         with open("desired_state.json", "r") as file:
@@ -3346,7 +3452,7 @@ def admin_stop_application(application: str, admin_user: str = Depends(require_a
             record_admin_audit(admin_user, "stop", application, None, "not_found")
             raise HTTPException(status_code=404, detail="Application not found")
         set_desired_status(owner, application, "stopped")
-        container = docker_client.containers.get(application)
+        container = get_container_by_name(application)
         container.stop()
         record_log(
             application,
