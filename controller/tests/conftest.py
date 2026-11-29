@@ -125,6 +125,8 @@ class FakeEngine:
         self.events = []
         self.next_ephemeral = 49000
         self.unhealthy_images = set()
+        # Host ports used by processes other than containers.
+        self.busy_host_ports = set()
         # Optional override: callable(container) -> bool
         self.health_policy = None
         self.containers_api = FakeContainers(self)
@@ -164,6 +166,10 @@ def engine(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(main, "docker_client", fake.client)
     monkeypatch.setattr(main, "health_check", fake.health_check)
+    monkeypatch.setattr(
+        main, "host_port_is_free", lambda port: port not in fake.busy_host_ports
+    )
+    main.DEPLOYMENT_PORTS.clear()
     return fake
 
 

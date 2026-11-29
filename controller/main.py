@@ -17,6 +17,7 @@ import time
 import requests
 import threading
 import shutil
+import socket
 import subprocess
 import tempfile
 import re
@@ -781,6 +782,103 @@ def reserve_application_name(application):
 def release_application_name(application):
     with DEPLOYMENTS_IN_PROGRESS_LOCK:
         DEPLOYMENTS_IN_PROGRESS.discard(application)
+        DEPLOYMENT_PORTS.pop(application, None)
+
+
+# Host ports handed out to applications, and ports picked by deployments
+# that are still running (application -> port).
+APPLICATION_PORTS = range(8000, 9000)
+DEPLOYMENT_PORTS = {}
+
+
+def host_port_is_free(port):
+    """True if nothing on this machine is listening on the port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(("0.0.0.0", port))
+        except OSError:
+            return False
+    return True
+
+
+def published_host_ports(container):
+    ports = set()
+    bindings = container.attrs["NetworkSettings"].get("Ports") or {}
+    for items in bindings.values():
+        for item in items or []:
+            try:
+                ports.add(int(item["HostPort"]))
+            except (KeyError, TypeError, ValueError):
+                pass
+    return ports
+
+
+def desired_application_ports():
+    """[(user_id, application, port)] for every app in desired state."""
+    try:
+        with open("desired_state.json", "r") as file:
+            desired_state = json.load(file)
+    except FileNotFoundError:
+        return []
+
+    entries = []
+    for user_id, user_data in desired_state.get("users", {}).items():
+        for name, config in user_data.get("applications", {}).items():
+            if config.get("port"):
+                entries.append((user_id, name, int(config["port"])))
+    for name, config in desired_state.get("applications", {}).items():
+        if config.get("port"):
+            entries.append((None, name, int(config["port"])))
+    return entries
+
+
+def choose_application_port(user_id, application):
+    """Pick the host port for a repository deployment.
+
+    A redeploy keeps the app's current port unless another app also
+    claims it. Otherwise the lowest port in APPLICATION_PORTS is used
+    that no other app in desired state (running or stopped), no other
+    container, no in-flight deployment and no other process uses.
+    The choice is held in DEPLOYMENT_PORTS until the deployment ends.
+    """
+    own_names = {application, application + CANDIDATE_SUFFIX}
+
+    with DEPLOYMENTS_IN_PROGRESS_LOCK:
+        claimed = set()
+        current_port = None
+
+        for owner, name, port in desired_application_ports():
+            if name == application and owner == user_id:
+                current_port = port
+            elif name != application:
+                claimed.add(port)
+
+        own_ports = set()
+        for container in docker_client.containers.list():
+            if container.name in own_names:
+                own_ports |= published_host_ports(container)
+            else:
+                claimed |= published_host_ports(container)
+
+        claimed |= {
+            port for name, port in DEPLOYMENT_PORTS.items()
+            if name != application
+        }
+
+        if (
+            current_port is not None
+            and current_port not in claimed
+            and (current_port in own_ports or host_port_is_free(current_port))
+        ):
+            DEPLOYMENT_PORTS[application] = current_port
+            return current_port
+
+        for port in APPLICATION_PORTS:
+            if port not in claimed and host_port_is_free(port):
+                DEPLOYMENT_PORTS[application] = port
+                return port
+
+    return None
 
 
 def deploy_repository_sync(payload, current_user):
@@ -1232,35 +1330,18 @@ CMD ["npm", "start"]
 
 
         # -------------------------------------------------
-        # Find a free application port
+        # Choose the application's host port
         # -------------------------------------------------
 
-        used_ports = set()
+        port = choose_application_port(user_id, application)
 
-        for container in docker_client.containers.list():
-
-            ports = container.attrs[
-                "NetworkSettings"
-            ].get("Ports", {})
-
-            binding = ports.get("8000/tcp")
-
-            if binding:
-
-                for item in binding:
-
-                    try:
-                        used_ports.add(
-                            int(item["HostPort"])
-                        )
-                    except Exception:
-                        pass
-
-
-        port = 8000
-
-        while port in used_ports:
-            port += 1
+        if port is None:
+            message = (
+                f"No free host port in {APPLICATION_PORTS.start}-"
+                f"{APPLICATION_PORTS.stop - 1}"
+            )
+            record_log(application, "container_deployment", "failed", message, user_id=user_id)
+            return {"status": "error", "message": message}
 
 
         # -------------------------------------------------
