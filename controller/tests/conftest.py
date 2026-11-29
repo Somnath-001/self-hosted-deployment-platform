@@ -21,7 +21,7 @@ CONTROLLER_DIR = Path(__file__).resolve().parents[1]
 if str(CONTROLLER_DIR) not in sys.path:
     sys.path.insert(0, str(CONTROLLER_DIR))
 
-os.environ.setdefault("DEPLOYHUB_SECRET_KEY", "test-only-secret")
+os.environ.setdefault("DEPLOYHUB_SECRET_KEY", "test-only-secret-" + "x" * 32)
 
 with mock.patch("docker.from_env", return_value=mock.MagicMock()), \
         mock.patch.object(threading.Thread, "start"):

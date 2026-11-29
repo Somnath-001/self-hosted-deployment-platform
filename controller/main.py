@@ -9,7 +9,8 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from analyzer.api_analyzer import analyze_changes
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+import base64
 from fastapi import FastAPI, Request
 import json
 import docker
@@ -81,10 +82,131 @@ DEPLOYMENT_ID = ContextVar("deployment_id", default=None)
 LOG_LOCK = threading.RLock()
 
 
+# Password storage: salted scrypt (memory-hard, Python standard library).
+# Stored as "scrypt$<n>$<r>$<p>$<salt b64>$<hash b64>".
+# Parameters follow OWASP's scrypt option N=2^14, r=8, p=5 (~16 MiB).
+SCRYPT_N = 2 ** 14
+SCRYPT_R = 8
+SCRYPT_P = 5
+SCRYPT_SALT_BYTES = 16
+SCRYPT_KEY_BYTES = 32
+SCRYPT_MAXMEM = 64 * 1024 * 1024
+LEGACY_SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+
+MIN_PASSWORD_LENGTH = 8
+MAX_PASSWORD_LENGTH = 1024
+USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,31}$")
+
+
+def _scrypt(password, salt, n, r, p):
+    return hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=n,
+        r=r,
+        p=p,
+        maxmem=SCRYPT_MAXMEM,
+        dklen=SCRYPT_KEY_BYTES
+    )
+
+
 def hash_password(password):
-    return hashlib.sha256(
-        password.encode("utf-8")
-    ).hexdigest()
+    salt = secrets.token_bytes(SCRYPT_SALT_BYTES)
+    key = _scrypt(password, salt, SCRYPT_N, SCRYPT_R, SCRYPT_P)
+    return "$".join([
+        "scrypt",
+        str(SCRYPT_N),
+        str(SCRYPT_R),
+        str(SCRYPT_P),
+        base64.b64encode(salt).decode("ascii"),
+        base64.b64encode(key).decode("ascii"),
+    ])
+
+
+def verify_password(password, stored_hash):
+    """Return (matches, needs_rehash).
+
+    Accepts the current scrypt format and the old unsalted SHA-256 hex
+    digests, so existing accounts keep working; those (and scrypt hashes
+    made with older parameters) are flagged for re-hashing.
+    """
+    if not isinstance(stored_hash, str):
+        return False, False
+
+    if stored_hash.startswith("scrypt$"):
+        try:
+            _, n, r, p, salt_b64, key_b64 = stored_hash.split("$")
+            n, r, p = int(n), int(r), int(p)
+            salt = base64.b64decode(salt_b64)
+            expected = base64.b64decode(key_b64)
+            actual = _scrypt(password, salt, n, r, p)
+        except (ValueError, TypeError):
+            return False, False
+        matches = hmac.compare_digest(actual, expected)
+        outdated = (n, r, p) != (SCRYPT_N, SCRYPT_R, SCRYPT_P)
+        return matches, matches and outdated
+
+    if LEGACY_SHA256_PATTERN.match(stored_hash):
+        legacy = hashlib.sha256(password.encode("utf-8")).hexdigest()
+        matches = hmac.compare_digest(legacy, stored_hash)
+        return matches, matches
+
+    return False, False
+
+
+# A real hash to check against when the username does not exist, so a
+# missing account takes as long as a wrong password.
+DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(16))
+
+
+# Failed-login throttling (in memory, per controller process).
+# Per username: stops password guessing against one account.
+LOGIN_MAX_FAILURES = 5
+# Per client address: higher, because on a self-hosted install most
+# people sign in from the same address (often 127.0.0.1) and a few typos
+# must not lock everyone out.
+LOGIN_MAX_FAILURES_PER_IP = 20
+LOGIN_FAILURE_WINDOW_SECONDS = 15 * 60
+LOGIN_FAILURES = {}
+LOGIN_FAILURES_LOCK = threading.Lock()
+
+
+def _login_throttle_keys(username, client_ip):
+    return [
+        (("user", username), LOGIN_MAX_FAILURES),
+        (("ip", client_ip), LOGIN_MAX_FAILURES_PER_IP),
+    ]
+
+
+def login_retry_after(username, client_ip, now=None):
+    """Seconds until another attempt is allowed, or 0."""
+    now = time.time() if now is None else now
+    wait = 0
+    with LOGIN_FAILURES_LOCK:
+        for key, limit in _login_throttle_keys(username, client_ip):
+            recent = [
+                t for t in LOGIN_FAILURES.get(key, [])
+                if now - t < LOGIN_FAILURE_WINDOW_SECONDS
+            ]
+            if recent:
+                LOGIN_FAILURES[key] = recent
+            else:
+                LOGIN_FAILURES.pop(key, None)
+            if len(recent) >= limit:
+                wait = max(wait, int(recent[0] + LOGIN_FAILURE_WINDOW_SECONDS - now) + 1)
+    return wait
+
+
+def record_login_failure(username, client_ip, now=None):
+    now = time.time() if now is None else now
+    with LOGIN_FAILURES_LOCK:
+        for key, _ in _login_throttle_keys(username, client_ip):
+            LOGIN_FAILURES.setdefault(key, []).append(now)
+
+
+def clear_login_failures(username):
+    with LOGIN_FAILURES_LOCK:
+        LOGIN_FAILURES.pop(("user", username), None)
 
 
 def load_users():
@@ -220,6 +342,24 @@ async def register(request: Request):
             "message": "Username and password are required"
         }
 
+    if not isinstance(username, str) or not USERNAME_PATTERN.match(username):
+        return {
+            "status": "error",
+            "message": (
+                "Username must be 3-32 characters: letters, digits, "
+                "'.', '_' or '-', starting with a letter or digit"
+            )
+        }
+
+    if (
+        not isinstance(password, str)
+        or not MIN_PASSWORD_LENGTH <= len(password) <= MAX_PASSWORD_LENGTH
+    ):
+        return {
+            "status": "error",
+            "message": f"Password must be at least {MIN_PASSWORD_LENGTH} characters"
+        }
+
     users = load_users()
 
     if username in users["users"]:
@@ -231,7 +371,7 @@ async def register(request: Request):
     users["users"][username] = {
         "user_id": username,
         "username": username,
-        "password_hash": hash_password(password),
+        "password_hash": await run_in_threadpool(hash_password, password),
         "role": "user"
     }
 
@@ -257,21 +397,60 @@ async def login(request: Request):
             "message": "Username and password are required"
         }
 
+    if (
+        not isinstance(username, str)
+        or not isinstance(password, str)
+        or len(password) > MAX_PASSWORD_LENGTH
+    ):
+        return {
+            "status": "error",
+            "message": "Invalid username or password"
+        }
+
+    client_ip = request.client.host if request.client else "unknown"
+
+    retry_after = login_retry_after(username, client_ip)
+    if retry_after:
+        minutes = max(1, (retry_after + 59) // 60)
+        return JSONResponse(
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+            content={
+                "status": "error",
+                "message": (
+                    "Too many failed sign-in attempts. "
+                    f"Try again in {minutes} minute{'s' if minutes != 1 else ''}."
+                )
+            }
+        )
+
     users = load_users()
 
     user = users["users"].get(username)
 
-    if not user:
+    # scrypt is deliberately slow; run it off the event loop.
+    if user:
+        matches, needs_rehash = await run_in_threadpool(
+            verify_password, password, user.get("password_hash")
+        )
+    else:
+        await run_in_threadpool(verify_password, password, DUMMY_PASSWORD_HASH)
+        matches, needs_rehash = False, False
+
+    if not matches:
+        record_login_failure(username, client_ip)
         return {
             "status": "error",
             "message": "Invalid username or password"
         }
 
-    if user["password_hash"] != hash_password(password):
-        return {
-            "status": "error",
-            "message": "Invalid username or password"
-        }
+    clear_login_failures(username)
+
+    # Upgrade old SHA-256 (or older scrypt) hashes now that we know the
+    # password; the account keeps working with no reset needed.
+    if needs_rehash:
+        user["password_hash"] = await run_in_threadpool(hash_password, password)
+        write_json_atomically(USERS_FILE, users)
 
     token = create_token(username)
     role = user.get("role", "user")
