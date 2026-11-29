@@ -131,6 +131,7 @@ def test_image_ref_falls_back_to_id_when_tag_is_gone(engine):
 # ---------------------------------------------------------------------------
 
 def test_repository_deploy_uses_unique_tag_and_keeps_old_image(engine, fake_repo_commands):
+    write_desired_state("deployhub/shop:latest", port=8000)
     engine.start_existing(APP, "deployhub/shop:latest", 8000)
     old_image_id = engine.images["deployhub/shop:latest"]
 

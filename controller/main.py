@@ -714,6 +714,75 @@ def run_deployment_with_context(payload, current_user, deployment_id):
         DEPLOYMENT_USER.reset(user_token)
 
 
+# Docker container name rules, capped at 63 characters. Also keeps the
+# name safe as a path component (api_contracts/<application>/).
+APPLICATION_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
+CANDIDATE_SUFFIX = "-candidate"
+
+DEPLOYMENTS_IN_PROGRESS = set()
+DEPLOYMENTS_IN_PROGRESS_LOCK = threading.Lock()
+
+
+def validate_application_name(application):
+    if not isinstance(application, str) or not APPLICATION_NAME_PATTERN.match(application):
+        return (
+            "Application name must start with a letter or digit and use only "
+            "letters, digits, '.', '_' or '-' (max 63 characters)"
+        )
+    if application.endswith(CANDIDATE_SUFFIX):
+        return (
+            f"Application name must not end with '{CANDIDATE_SUFFIX}'; "
+            "DeployHub uses that suffix for validation containers"
+        )
+    return None
+
+
+def find_container_by_name(name):
+    """Exact-name lookup (containers.get also matches ID prefixes)."""
+    try:
+        container = docker_client.containers.get(name)
+    except docker.errors.NotFound:
+        return None
+    return container if container.name == name else None
+
+
+def check_application_name_available(user_id, application):
+    """Return an error message if user_id may not deploy this name.
+
+    Container names are global on the Docker host while applications
+    are owned per user, so a name already owned by another user, or used
+    by a container DeployHub does not manage for this user, is refused
+    instead of having its container replaced.
+    """
+    owner = get_application_user_id(application)
+
+    if owner is not None and owner != user_id:
+        return f"Application name '{application}' is already used by another account"
+
+    if owner is None:
+        for name in (application, application + CANDIDATE_SUFFIX):
+            if find_container_by_name(name) is not None:
+                return (
+                    f"A container named '{name}' already exists on this host "
+                    "and is not managed by your account; choose another name"
+                )
+
+    return None
+
+
+def reserve_application_name(application):
+    with DEPLOYMENTS_IN_PROGRESS_LOCK:
+        if application in DEPLOYMENTS_IN_PROGRESS:
+            return False
+        DEPLOYMENTS_IN_PROGRESS.add(application)
+        return True
+
+
+def release_application_name(application):
+    with DEPLOYMENTS_IN_PROGRESS_LOCK:
+        DEPLOYMENTS_IN_PROGRESS.discard(application)
+
+
 def deploy_repository_sync(payload, current_user):
 
     user_id = current_user
@@ -749,6 +818,32 @@ def deploy_repository_sync(payload, current_user):
             "status": "error",
             "message": "Only public GitHub repository URLs are supported"
         }
+
+    name_error = validate_application_name(application)
+    if name_error:
+        record_log(progress_application, "deploy_validation", "failed", name_error, user_id=user_id)
+        return {"status": "error", "message": name_error}
+
+    # One deployment per application name at a time; the ownership check
+    # runs after reserving so two users can't claim a new name at once.
+    if not reserve_application_name(application):
+        message = f"A deployment of '{application}' is already in progress"
+        record_log(application, "deploy_validation", "failed", message, user_id=user_id)
+        return {"status": "error", "message": message}
+
+    try:
+        name_error = check_application_name_available(user_id, application)
+        if name_error:
+            record_log(application, "deploy_validation", "failed", name_error, user_id=user_id)
+            return {"status": "error", "message": name_error}
+        return deploy_reserved_repository(
+            user_id, repository, branch, application, runtime
+        )
+    finally:
+        release_application_name(application)
+
+
+def deploy_reserved_repository(user_id, repository, branch, application, runtime):
 
     work_dir = tempfile.mkdtemp(
         prefix="deployhub-"
