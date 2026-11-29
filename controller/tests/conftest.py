@@ -33,9 +33,18 @@ with mock.patch("docker.from_env", return_value=mock.MagicMock()), \
 # ---------------------------------------------------------------------------
 
 class FakeImage:
-    def __init__(self, ref, image_id):
-        self.tags = [ref]
+    def __init__(self, ref, image_id, engine=None):
         self.id = image_id
+        if engine is None:
+            self.tags = [ref]
+            self.attrs = {}
+        else:
+            self.tags = sorted(r for r, i in engine.images.items() if i == image_id)
+            meta = engine.image_meta.get(image_id, {})
+            self.attrs = {
+                "Created": meta.get("created", ""),
+                "Config": {"Labels": meta.get("labels", {})},
+            }
 
 
 class FakeContainer:
@@ -58,6 +67,8 @@ class FakeContainer:
 
     @property
     def image(self):
+        if self.image_ref not in self.engine.images:
+            raise docker.errors.ImageNotFound(f"No such image: {self.image_ref}")
         return FakeImage(self.image_ref, self.engine.images[self.image_ref])
 
     def reload(self):
@@ -87,8 +98,9 @@ class FakeContainers:
         except KeyError:
             raise docker.errors.NotFound(f"No such container: {name}")
 
-    def list(self):
-        return [c for c in self.engine.containers.values() if c.status == "running"]
+    def list(self, all=False):
+        return [c for c in self.engine.containers.values()
+                if all or c.status == "running"]
 
     def run(self, image, name, ports, environment=None, detach=True):
         if name in self.engine.containers:
@@ -112,7 +124,28 @@ class FakeImages:
     def get(self, ref):
         if ref not in self.engine.images:
             raise docker.errors.ImageNotFound(f"No such image: {ref}")
-        return FakeImage(ref, self.engine.images[ref])
+        return FakeImage(ref, self.engine.images[ref], self.engine)
+
+    def list(self, filters=None):
+        wanted = (filters or {}).get("label")
+        key, _, value = (wanted or "").partition("=")
+        result = []
+        for image_id in sorted(set(self.engine.images.values())):
+            labels = self.engine.image_meta.get(image_id, {}).get("labels", {})
+            if wanted is None or labels.get(key) == value:
+                ref = next(r for r, i in self.engine.images.items() if i == image_id)
+                result.append(FakeImage(ref, image_id, self.engine))
+        return result
+
+    def remove(self, image_id, force=False):
+        if not any(r for r, i in self.engine.images.items() if i == image_id):
+            raise docker.errors.ImageNotFound(f"No such image: {image_id}")
+        for container in self.engine.containers.values():
+            if self.engine.images.get(container.image_ref) == image_id:
+                raise docker.errors.APIError(f"conflict: image {image_id} is in use")
+        for ref in [r for r, i in self.engine.images.items() if i == image_id]:
+            del self.engine.images[ref]
+        self.engine.events.append(("rmi", image_id))
 
     def pull(self, ref):
         raise docker.errors.APIError("pull disabled in tests")
@@ -120,7 +153,9 @@ class FakeImages:
 
 class FakeEngine:
     def __init__(self):
-        self.images = {}
+        self.images = {}            # ref -> image id
+        self.image_meta = {}        # image id -> {"labels", "created"}
+        self.build_counter = 0
         self.containers = {}
         self.events = []
         self.next_ephemeral = 49000
@@ -137,8 +172,15 @@ class FakeEngine:
     def client(self):
         return mock.Mock(containers=self.containers_api, images=self.images_api)
 
-    def add_image(self, ref):
-        self.images[ref] = "sha256:" + hashlib.sha256(ref.encode()).hexdigest()
+    def add_image(self, ref, labels=None):
+        image_id = "sha256:" + hashlib.sha256(ref.encode()).hexdigest()
+        self.images[ref] = image_id
+        self.build_counter += 1
+        self.image_meta[image_id] = {
+            "labels": dict(labels or {}),
+            # Docker's Created is an RFC 3339 string; later sorts higher.
+            "created": f"2026-11-29T10:00:{self.build_counter:05d}Z",
+        }
 
     def start_existing(self, name, image_ref, host_port, environment=None):
         if image_ref not in self.images:
@@ -192,9 +234,13 @@ def fake_repo_commands(monkeypatch, engine):
             return subprocess.CompletedProcess(args, 0, commit + "\n", "")
         if args[:2] == ["docker", "build"]:
             tag = args[args.index("-t") + 1]
+            labels = dict(
+                args[i + 1].split("=", 1)
+                for i, arg in enumerate(args) if arg == "--label"
+            )
             builds.append(tag)
             dockerfiles.append((Path(args[-1]) / "Dockerfile").read_text())
-            engine.add_image(tag)
+            engine.add_image(tag, labels)
             return subprocess.CompletedProcess(args, 0, "built", "")
         raise AssertionError(f"unexpected subprocess call: {args}")
 

@@ -1173,6 +1173,91 @@ def choose_application_port(user_id, application):
     return None
 
 
+IMAGE_APP_LABEL = "deployhub.application"
+IMAGE_OWNER_LABEL = "deployhub.owner"
+
+
+def keep_images_per_application():
+    try:
+        return max(1, int(os.environ.get("DEPLOYHUB_KEEP_IMAGES", "3")))
+    except ValueError:
+        return 3
+
+
+def protected_image_ids():
+    """Image IDs that must never be removed: used by any container
+    (running or stopped) or named as any application's desired image."""
+    ids = set()
+
+    for container in docker_client.containers.list(all=True):
+        try:
+            ids.add(container.image.id)
+        except docker.errors.ImageNotFound:
+            pass
+
+    try:
+        with open("desired_state.json", "r") as file:
+            desired_state = json.load(file)
+    except FileNotFoundError:
+        desired_state = {}
+
+    configs = list(desired_state.get("applications", {}).values())
+    for user_data in desired_state.get("users", {}).values():
+        configs.extend(user_data.get("applications", {}).values())
+
+    for config in configs:
+        ref = config.get("image")
+        if not ref:
+            continue
+        try:
+            ids.add(docker_client.images.get(ref).id)
+        except docker.errors.ImageNotFound:
+            pass
+
+    return ids
+
+
+def cleanup_application_images(application, keep=None):
+    """Remove an application's old DeployHub-built images.
+
+    Only images carrying the label deployhub.application=<application>
+    are considered, newest first; the newest `keep` (default
+    DEPLOYHUB_KEEP_IMAGES, 3) are kept, as is any image in use or named
+    in desired state. Cleanup problems are logged and never fail the
+    caller.
+    """
+    keep = keep_images_per_application() if keep is None else keep
+
+    try:
+        images = docker_client.images.list(
+            filters={"label": f"{IMAGE_APP_LABEL}={application}"}
+        )
+        images.sort(key=lambda image: image.attrs.get("Created", ""), reverse=True)
+        protected = protected_image_ids()
+
+        removed = []
+        for image in images[keep:]:
+            if image.id in protected:
+                continue
+            try:
+                docker_client.images.remove(image.id)
+            except docker.errors.APIError:
+                continue  # in use by now, or already gone
+            removed.extend(image.tags or [image.id])
+    except Exception as error:
+        record_log(application, "image_cleanup", "failed", str(error))
+        return []
+
+    if removed:
+        record_log(
+            application,
+            "image_cleanup",
+            "success",
+            f"Removed {len(removed)} old image(s): {', '.join(removed)}"
+        )
+    return removed
+
+
 PYTHON_ENTRY_FILES = ("app.py", "main.py", "server.py")
 
 
@@ -1527,7 +1612,12 @@ def deploy_reserved_repository(user_id, repository, branch, application, runtime
         # Build Docker image
         # -------------------------------------------------
 
-        build_command = ["docker", "build", "-t", image_tag, work_dir]
+        build_command = [
+            "docker", "build", "-t", image_tag,
+            "--label", f"{IMAGE_APP_LABEL}={application}",
+            "--label", f"{IMAGE_OWNER_LABEL}={user_id}",
+            work_dir
+        ]
         transient_registry_errors = (
             "deadlineexceeded",
             "i/o timeout",
@@ -1641,6 +1731,10 @@ def deploy_reserved_repository(user_id, repository, branch, application, runtime
 
         if result.get("status") != "healthy":
 
+            # The running release (if any) is in use and therefore kept;
+            # failed builds beyond the limit are removed.
+            cleanup_application_images(application)
+
             record_log(application, "container_deployment", "failed", result.get("reason") or "Container deployment failed", user_id=user_id)
 
             return {
@@ -1726,6 +1820,10 @@ def deploy_reserved_repository(user_id, repository, branch, application, runtime
 
 
         write_json_atomically("desired_state.json", desired_state)
+
+        # After desired state names the new image, older builds beyond
+        # the limit are no longer needed.
+        cleanup_application_images(application)
 
 
         return {
@@ -1959,11 +2057,16 @@ def get_commit_sha(work_dir):
     return result.stdout.strip()
 
 def build_image_version(commit_sha):
-    """Unique, readable image tag: <commit>-<UTC build time>."""
+    """Unique, readable image tag: <commit>-<UTC build time>-<random>.
+
+    The random suffix keeps two builds of the same commit in the same
+    second from sharing (and overwriting) a tag.
+    """
     build_time = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    suffix = secrets.token_hex(3)
     if commit_sha:
-        return f"{commit_sha[:12]}-{build_time}"
-    return build_time
+        return f"{commit_sha[:12]}-{build_time}-{suffix}"
+    return f"{build_time}-{suffix}"
 
 def deploy_container(
     application,
@@ -2910,7 +3013,29 @@ def delete_application(
 
     try:
         get_user_application(current_user, application)
+    except Exception as e:
+        return {
+            "application": application,
+            "status": "error",
+            "message": str(e)
+        }
 
+    if not reserve_application_name(application):
+        return {
+            "application": application,
+            "status": "error",
+            "message": f"A deployment of '{application}' is in progress"
+        }
+
+    try:
+        return delete_reserved_application(application)
+    finally:
+        release_application_name(application)
+
+
+def delete_reserved_application(application):
+
+    try:
         with open("desired_state.json", "r") as file:
             desired_state = json.load(file)
 
@@ -2989,18 +3114,22 @@ def delete_application(
         # Save desired state
         # ---------------------------------------------
 
-        with open("desired_state.json", "w") as file:
+        write_json_atomically("desired_state.json", desired_state)
 
-            json.dump(
-                desired_state,
-                file,
-                indent=2
-            )
+        # Remove the app's images and API baseline, so a later app
+        # with the same name starts fresh (and is not gated by the
+        # previous owner's API contract).
+        removed_images = cleanup_application_images(application, keep=0)
+        shutil.rmtree(
+            os.path.join("api_contracts", application),
+            ignore_errors=True
+        )
 
         return {
             "application": application,
             "user_id": user_id,
-            "status": "deleted"
+            "status": "deleted",
+            "removed_images": removed_images
         }
 
     except Exception as e:

@@ -235,3 +235,15 @@ def test_restart_rejects_other_users_application(engine):
 
     assert result["status"] == "error"
     assert engine.containers[APP] is old
+
+
+def test_builds_in_the_same_second_get_distinct_tags(engine, fake_repo_commands):
+    write_desired_state("shop:v1", port=8000)
+    engine.start_existing(APP, "shop:v1", 8000)
+
+    first = deploy_from_repo()
+    second = deploy_from_repo()
+
+    assert first["image"] != second["image"]
+    # The first build's image still exists for rollback.
+    assert first["image"] in engine.images
