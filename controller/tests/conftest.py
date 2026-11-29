@@ -178,21 +178,30 @@ def fake_repo_commands(monkeypatch, engine):
     """Stub `git clone`, `git rev-parse` and `docker build` for repository deploys."""
     commit = "0123456789abcdef0123456789abcdef01234567"
     builds = []
+    dockerfiles = []
+    # Files the fake clone writes; tests may replace this mapping.
+    repo_files = {"app.py": "print('app')\n", "requirements.txt": ""}
 
     def run(args, **kwargs):
         if args[:2] == ["git", "clone"]:
             work_dir = Path(args[-1])
-            (work_dir / "app.py").write_text("print('app')\n")
-            (work_dir / "requirements.txt").write_text("")
+            for name, content in repo_files.items():
+                (work_dir / name).write_text(content)
             return subprocess.CompletedProcess(args, 0, "", "")
         if args[:2] == ["git", "-C"] and "rev-parse" in args:
             return subprocess.CompletedProcess(args, 0, commit + "\n", "")
         if args[:2] == ["docker", "build"]:
             tag = args[args.index("-t") + 1]
             builds.append(tag)
+            dockerfiles.append((Path(args[-1]) / "Dockerfile").read_text())
             engine.add_image(tag)
             return subprocess.CompletedProcess(args, 0, "built", "")
         raise AssertionError(f"unexpected subprocess call: {args}")
 
     monkeypatch.setattr(main.subprocess, "run", run)
-    return {"commit": commit, "builds": builds}
+    return {
+        "commit": commit,
+        "builds": builds,
+        "dockerfiles": dockerfiles,
+        "repo_files": repo_files,
+    }

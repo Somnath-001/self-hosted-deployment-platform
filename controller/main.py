@@ -31,16 +31,6 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from starlette.concurrency import run_in_threadpool
 
-sys.path.append(
-    os.path.dirname(
-        os.path.dirname(
-            os.path.abspath(__file__)
-        )
-    )
-)
-
-from analyzer.api_analyzer import analyze_changes
-
 app = FastAPI(title="Deployment Controller")
 
 def load_secret_key():
@@ -1183,6 +1173,69 @@ def choose_application_port(user_id, application):
     return None
 
 
+PYTHON_ENTRY_FILES = ("app.py", "main.py", "server.py")
+
+
+def generate_dockerfile(runtime, files):
+    """Return (Dockerfile text, error message) for a cloned repository.
+
+    files is the set of names at the repository root. Python dependencies
+    come from requirements.txt, else pyproject.toml (pip install .), else
+    Pipfile (pipenv; locked first when Pipfile.lock is missing); with none of them
+    the install step is skipped. Node uses npm ci when a lockfile exists.
+    """
+    if runtime == "python":
+        entry_file = next((name for name in PYTHON_ENTRY_FILES if name in files), None)
+        if not entry_file:
+            return None, (
+                "Python entry file not found. "
+                "Expected app.py, main.py or server.py"
+            )
+
+        if "requirements.txt" in files:
+            install = "RUN pip install --no-cache-dir -r requirements.txt\n"
+        elif "pyproject.toml" in files:
+            install = "RUN pip install --no-cache-dir .\n"
+        elif "Pipfile" in files:
+            # pipenv only installs into the system interpreter from a
+            # lockfile, so lock first when the repository has none.
+            lock = "" if "Pipfile.lock" in files else " && pipenv lock"
+            install = (
+                "RUN pip install --no-cache-dir pipenv"
+                f"{lock}"
+                " && pipenv install --system --deploy"
+                " && pip uninstall -y pipenv\n"
+            )
+        else:
+            install = ""
+
+        return (
+            "FROM python:3.12-slim\n\n"
+            "WORKDIR /app\n\n"
+            "COPY . .\n\n"
+            f"{install}\n"
+            "EXPOSE 8000\n\n"
+            f'CMD ["python", "{entry_file}"]\n'
+        ), None
+
+    if runtime == "node":
+        if "package.json" not in files:
+            return None, "package.json not found"
+
+        install = "npm ci" if "package-lock.json" in files else "npm install"
+        return (
+            "FROM node:20-alpine\n\n"
+            "WORKDIR /app\n\n"
+            "COPY package*.json ./\n\n"
+            f"RUN {install}\n\n"
+            "COPY . .\n\n"
+            "EXPOSE 8000\n\n"
+            'CMD ["npm", "start"]\n'
+        ), None
+
+    return None, f"Unsupported runtime: {runtime}"
+
+
 def deploy_repository_sync(payload, current_user):
 
     user_id = current_user
@@ -1347,107 +1400,15 @@ def deploy_reserved_repository(user_id, repository, branch, application, runtime
         # Python application
         # -------------------------------------------------
 
-        if detected_runtime == "python":
+        dockerfile, dockerfile_error = generate_dockerfile(
+            detected_runtime, files
+        )
 
-            if "requirements.txt" not in files:
-
-                # Create minimal requirements file
-                requirements = ""
-
-                if "fastapi" in files:
-                    requirements += "fastapi\n"
-
-                if "flask" in files:
-                    requirements += "flask\n"
-
-                if requirements:
-                    with open(
-                        os.path.join(
-                            work_dir,
-                            "requirements.txt"
-                        ),
-                        "w"
-                    ) as file:
-                        file.write(requirements)
-
-            entry_file = None
-
-            for candidate in [
-                "app.py",
-                "main.py",
-                "server.py"
-            ]:
-
-                if os.path.exists(
-                    os.path.join(
-                        work_dir,
-                        candidate
-                    )
-                ):
-                    entry_file = candidate
-                    break
-
-            if not entry_file:
-
-                record_log(application, "runtime_detection", "failed", "Python entry file not found", user_id=user_id)
-
-                return {
-                    "status": "error",
-                    "message":
-                        "Python entry file not found. "
-                        "Expected app.py, main.py or server.py"
-                }
-
-            dockerfile = f"""FROM python:3.12-slim
-
-WORKDIR /app
-
-COPY . .
-
-RUN pip install --no-cache-dir -r requirements.txt
-
-EXPOSE 8000
-
-CMD ["python", "{entry_file}"]
-"""
-
-        # -------------------------------------------------
-        # Node.js application
-        # -------------------------------------------------
-
-        elif detected_runtime == "node":
-
-            if "package.json" not in files:
-
-                record_log(application, "runtime_detection", "failed", "package.json not found for Node.js application", user_id=user_id)
-
-                return {
-                    "status": "error",
-                    "message":
-                        "package.json not found"
-                }
-
-            dockerfile = """FROM node:20-alpine
-
-WORKDIR /app
-
-COPY package*.json ./
-
-RUN npm install
-
-COPY . .
-
-EXPOSE 8000
-
-CMD ["npm", "start"]
-"""
-
-        else:
-
+        if dockerfile_error:
+            record_log(application, "runtime_detection", "failed", dockerfile_error, user_id=user_id)
             return {
                 "status": "error",
-                "message":
-                    f"Unsupported runtime: {detected_runtime}"
+                "message": dockerfile_error
             }
 
 
@@ -1727,22 +1688,14 @@ CMD ["npm", "start"]
 
         except FileNotFoundError:
 
-            desired_state = {
-                "applications": {}
-            }
+            desired_state = {}
 
-
-        if "users" not in desired_state:
-
-            desired_state = {
-                "users": {}
-            }
-
-        if user_id not in desired_state["users"]:
-
-            desired_state["users"][user_id] = {
-                "applications": {}
-            }
+        # Add the user-based section without discarding anything already
+        # in the file (older files keep a top-level "applications" map).
+        desired_state.setdefault("users", {})
+        desired_state["users"].setdefault(user_id, {}).setdefault(
+            "applications", {}
+        )
 
 
         desired_state["users"][user_id]["applications"][
@@ -1772,16 +1725,7 @@ CMD ["npm", "start"]
         }
 
 
-        with open(
-            "desired_state.json",
-            "w"
-        ) as file:
-
-            json.dump(
-                desired_state,
-                file,
-                indent=2
-            )
+        write_json_atomically("desired_state.json", desired_state)
 
 
         return {
