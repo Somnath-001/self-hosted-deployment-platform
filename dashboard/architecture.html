@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f3f6fc"><title>DeployHub · Architecture</title><link rel="stylesheet" href="/pages.css"></head>
+<body>
+<header class="topbar"><a class="brand" href="/overview">Deploy<span>Hub</span></a><nav class="nav" aria-label="Main navigation"><a href="/overview">Overview</a><a href="/architecture" aria-current="page">Architecture</a><a href="/security">Security</a><a id="accountLink" href="/login">Sign in</a></nav></header>
+<main class="wrap"><section class="hero"><div class="eyebrow">System architecture</div><h1>A small controller coordinates the whole release.</h1><p>DeployHub keeps the control plane in the controller and runs each application as a Docker container. The dashboard follows progress through authenticated API requests.</p><div class="actions"><a id="dashboardCta" class="btn primary" href="/login">View dashboard</a><a class="btn" href="/overview">Platform overview</a></div></section>
+<section class="section"><div class="section-head"><h2>Deployment request flow</h2><p>Each stage reports progress and records its result for the user.</p></div><div class="diagram"><div class="node"><strong>Dashboard</strong><span>Authenticated deploy request</span></div><div class="arrow">→</div><div class="node"><strong>Controller</strong><span>Validate, clone, inspect</span></div><div class="arrow">→</div><div class="node"><strong>Docker</strong><span>Build candidate container</span></div><div class="arrow">→</div><div class="node"><strong>Health checks</strong><span>Verify candidate and rollout</span></div></div></section>
+<section class="section"><div class="grid"><article class="card"><div class="icon">01</div><h3>Control plane</h3><p>FastAPI handles authentication, deployment actions, application status, release history, and admin operations.</p></article><article class="card"><div class="icon">02</div><h3>Container runtime</h3><p>Docker builds and runs application containers. Candidate checks help identify startup or health failures during rollout.</p></article><article class="card"><div class="icon">03</div><h3>Local records</h3><p>JSON files hold user, desired state, deployment history, activity, and audit records for this demo.</p></article></div></section>
+<section class="section"><div class="section-head"><h2>Failure-aware rollout</h2><p>The UI displays reported steps, highlights failures, and offers step-specific recovery guidance. API contract comparison can block a deployment when it detects a removed endpoint or other supported breaking change.</p></div><div class="callout"><strong>Operational note:</strong> This implementation is a self-hosted demo platform. Its JSON storage is appropriate for a small demonstration; production use would typically require stronger persistence and operational hardening.</div></section>
+<footer class="footer"><span>DeployHub · Architecture</span><span><a href="/overview">Overview</a> · <a href="/security">Security and roles</a></span></footer></main><script>
+(() => {
+  const token = localStorage.getItem('deployhub-token');
+  if (!token) return;
+
+  const role = localStorage.getItem('deployhub-role') || 'user';
+  const isAdmin = role === 'admin';
+  const dashboardCta = document.getElementById('dashboardCta');
+  dashboardCta.href = isAdmin ? '/admin' : '/dashboard';
+  dashboardCta.textContent = isAdmin ? 'Open admin dashboard' : 'Open your dashboard';
+
+  const accountLink = document.getElementById('accountLink');
+  accountLink.href = isAdmin ? '/admin' : '/dashboard';
+  accountLink.textContent = isAdmin ? 'Admin dashboard' : 'My dashboard';
+  document.getElementById('registerLink')?.remove();
+
+  const signOut = document.createElement('a');
+  signOut.href = '#sign-out';
+  signOut.textContent = 'Sign out';
+  signOut.addEventListener('click', event => {
+    event.preventDefault();
+    localStorage.removeItem('deployhub-token');
+    localStorage.removeItem('deployhub-role');
+    location.href = '/login';
+  });
+  document.querySelector('.nav').appendChild(signOut);
+})();
+</script>
+</body></html>

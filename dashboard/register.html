@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#182c54">
+  <title>Create account · DeployHub</title>
+  <link rel="stylesheet" href="/auth.css">
+</head>
+<body>
+  <main class="auth-shell">
+    <aside class="brand-panel">
+      <div class="brand-logo">Deploy<span>Hub</span></div>
+      <div class="brand-copy">
+        <div class="eyebrow">A better view of what you ship</div>
+        <h1>Your next<br>deployment starts here.</h1>
+        <p>Create a workspace and bring your applications together in one clear control plane.</p>
+      </div>
+      <div class="brand-foot">Self-hosted deployment control plane</div>
+    </aside>
+    <section class="form-panel">
+      <div class="form-content">
+        <h2>Create your account</h2>
+        <p class="form-intro">Set up your DeployHub workspace in a few seconds.</p>
+        <form id="registerForm" autocomplete="on">
+          <label for="username">Username</label>
+          <input id="username" name="username" type="text" autocomplete="username" placeholder="Choose a username" required minlength="3">
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" autocomplete="new-password" placeholder="Choose a password" required minlength="8">
+          <button class="primary" type="submit">Create account</button>
+        </form>
+        <div id="message" role="status" aria-live="polite"></div>
+        <p class="auth-switch">Already have an account? <a href="/login">Sign in</a></p>
+        <div class="form-note">Your new account starts with standard user access. An administrator can grant elevated access when needed.</div>
+      </div>
+    </section>
+  </main>
+<script>
+document.getElementById('registerForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector('button[type="submit"]');
+  const message = document.getElementById('message');
+  button.disabled = true;
+  button.textContent = 'Creating account…';
+  message.classList.remove('success');
+  message.textContent = '';
+  try {
+    const response = await fetch('/auth/register', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({username: document.getElementById('username').value.trim(), password: document.getElementById('password').value})
+    });
+    const data = await response.json();
+    if (data.status !== 'success') throw new Error(data.message || 'Unable to create account. Try another username.');
+    message.classList.add('success');
+    message.textContent = 'Your account is ready. Taking you to sign in…';
+    setTimeout(() => location.href = '/login', 900);
+  } catch (error) {
+    message.textContent = error.message || 'Unable to reach DeployHub. Try again.';
+    button.disabled = false;
+    button.textContent = 'Create account';
+  }
+});
+</script>
+</body>
+</html>

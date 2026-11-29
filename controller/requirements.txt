@@ -3,3 +3,4 @@ uvicorn
 pydantic
 docker
 requests
+PyJWT>=2.0

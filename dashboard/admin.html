@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111827">
+  <title>Admin control · DeployHub</title>
+  <style>
+    :root{color-scheme:light;--page:#f4f6fb;--surface:#fff;--surface-soft:#f8faff;--ink:#17233a;--muted:#6b7890;--line:#e5eaf2;--blue:#4778f5;--green:#12805c;--red:#c03950;--shadow:0 10px 28px rgba(30,48,82,.055)}
+    html[data-theme="dark"]{color-scheme:dark;--page:#0e1421;--surface:#171f30;--surface-soft:#111a29;--ink:#e7ecf5;--muted:#9aa8bf;--line:#2b374b;--blue:#89aaff;--green:#6bd6ad;--red:#ff8295;--shadow:0 12px 30px rgba(0,0,0,.2)}
+    *{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;transition:background .2s,color .2s}
+    header{position:sticky;top:0;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:18px;padding:15px max(5%,calc((100% - 1320px)/2));background:var(--surface);border-bottom:1px solid var(--line);box-shadow:0 3px 15px rgba(20,35,62,.04)}
+    .logo{font-size:22px;font-weight:800;letter-spacing:-.4px;transition:transform .25s ease,letter-spacing .25s ease;white-space:nowrap}.logo:hover{transform:translateY(-1px);letter-spacing:.2px}.logo span{background:linear-gradient(135deg,#4778f5,#9274f6);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
+    .header-actions{display:flex;align-items:center;gap:9px}.button{min-height:38px;padding:8px 12px;border:1px solid var(--line);border-radius:9px;background:var(--surface);color:var(--ink);font:inherit;font-size:13px;font-weight:600;cursor:pointer;transition:background .18s,border-color .18s,transform .18s}.button:hover{transform:translateY(-1px);background:var(--surface-soft);border-color:#a9b8d3}.button-icon{width:39px;padding:0;font-size:17px}.button.stop{border-color:transparent;background:#fff0f1;color:#b72e45}.button.stop:hover{background:#ffe2e5}.button:disabled{opacity:.55;cursor:wait;transform:none}
+    .wrap{max-width:1320px;margin:0 auto;padding:36px 28px 60px}.eyebrow{color:var(--blue);font-size:11px;font-weight:800;letter-spacing:1.5px;text-transform:uppercase}.page-heading{display:flex;justify-content:space-between;align-items:flex-end;gap:20px;margin-bottom:24px}.page-heading h1{margin:5px 0 4px;font-size:30px;letter-spacing:-1.1px;line-height:1.2}.page-heading p{margin:0;color:var(--muted)}
+    .metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}.metric,.panel{border:1px solid var(--line);border-radius:14px;background:var(--surface);box-shadow:var(--shadow)}.metric{position:relative;overflow:hidden;padding:18px 19px}.metric:after{position:absolute;right:-22px;top:-30px;width:90px;height:90px;border:1px solid var(--line);border-radius:50%;content:"";box-shadow:0 0 0 13px color-mix(in srgb,var(--blue) 5%,transparent)}.metric-label{color:var(--muted);font-size:12px;font-weight:600}.metric strong{display:block;margin-top:8px;font-size:30px;letter-spacing:-1px;line-height:1.1}.metric-mark{position:absolute;right:17px;bottom:17px;color:var(--blue);font-size:13px}
+    .panel{margin-top:19px;padding:20px 21px}.panel-heading{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px}.panel-heading h2{margin:0;font-size:16px;letter-spacing:-.25px}.panel-heading p{margin:3px 0 0;color:var(--muted);font-size:12px}.table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:820px}th,td{padding:12px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}th{color:var(--muted);font-size:10px;font-weight:800;letter-spacing:.8px;text-transform:uppercase}td{font-size:13px}tbody tr:last-child td{border-bottom:0}.app-name{font-weight:700}.subtle{display:block;max-width:230px;overflow:hidden;color:var(--muted);font-size:11px;text-overflow:ellipsis;white-space:nowrap}.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:999px;background:var(--surface-soft);color:var(--muted);font-size:11px;font-weight:700;white-space:nowrap}.pill:before{width:6px;height:6px;border-radius:50%;background:currentColor;content:""}.pill.good{background:color-mix(in srgb,var(--green) 11%,var(--surface));color:var(--green)}.pill.bad{background:color-mix(in srgb,var(--red) 10%,var(--surface));color:var(--red)}.empty{text-align:center;color:var(--muted);padding:26px}.message{min-height:0;margin:0 0 14px;color:var(--red);font-size:13px}.message:empty{display:none}
+    html[data-theme="dark"] .button.stop{background:#3a202b;color:#ff9bab}html[data-theme="dark"] .button.stop:hover{background:#4b2532}
+    @media(max-width:760px){header{padding:12px 16px}.header-actions{gap:6px}.button{padding:7px 9px;font-size:12px}.button-icon{width:36px;padding:0}.wrap{padding:28px 16px 44px}.page-heading{align-items:flex-start;flex-direction:column}.metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.metric{padding:15px}.metric strong{font-size:26px}.panel{padding:16px 13px}.logo{font-size:20px}}
+    @media(max-width:410px){.header-actions .user-link{display:none}.page-heading h1{font-size:26px}}
+  </style>
+</head>
+<body>
+  <header>
+    <div class="logo">Deploy<span>Hub</span></div>
+    <nav class="header-actions" aria-label="Dashboard actions">
+      <button class="button user-link" type="button" onclick="location.href='/overview'">Overview</button>
+      <button class="button user-link" type="button" onclick="location.href='/architecture'">Architecture</button>
+      <button class="button user-link" type="button" onclick="location.href='/security'">Security</button>
+      <button class="button button-icon" id="themeToggle" type="button" onclick="toggleTheme()" aria-label="Switch to dark mode" title="Switch to dark mode">🌙</button>
+      <button class="button user-link" type="button" onclick="location.href='/dashboard'">User dashboard</button>
+      <button class="button" type="button" onclick="logout()">Sign out</button>
+    </nav>
+  </header>
+  <main class="wrap">
+    <div class="page-heading">
+      <div><div class="eyebrow">Operations overview</div><h1>Application control</h1><p>Monitor applications across your DeployHub workspace.</p></div>
+      <button class="button" type="button" onclick="loadAll()">↻ &nbsp;Refresh data</button>
+    </div>
+    <div class="message" id="message" role="status" aria-live="polite"></div>
+    <section class="metrics" aria-label="Application summary">
+      <article class="metric"><div class="metric-label">Applications</div><strong id="total">—</strong><span class="metric-mark">◫</span></article>
+      <article class="metric"><div class="metric-label">Running</div><strong id="running">—</strong><span class="metric-mark">↗</span></article>
+      <article class="metric"><div class="metric-label">Unhealthy</div><strong id="unhealthy">—</strong><span class="metric-mark">!</span></article>
+      <article class="metric"><div class="metric-label">Stopped</div><strong id="stopped">—</strong><span class="metric-mark">Ⅱ</span></article>
+    </section>
+    <section class="panel">
+      <div class="panel-heading"><div><h2>All applications</h2><p>Live status and deployment details for every user.</p></div></div>
+      <div class="table-wrap"><table><thead><tr><th>Owner</th><th>Application</th><th>Runtime status</th><th>Health</th><th>Version</th><th>Image</th><th>Control</th></tr></thead><tbody id="apps"><tr><td class="empty" colspan="7">Loading applications…</td></tr></tbody></table></div>
+    </section>
+    <section class="panel">
+      <div class="panel-heading"><div><h2>Admin activity</h2><p>Recent administrative actions across the platform.</p></div></div>
+      <div class="table-wrap"><table><thead><tr><th>Time</th><th>Admin</th><th>Action</th><th>Application</th><th>Owner</th><th>Result</th></tr></thead><tbody id="audit"><tr><td class="empty" colspan="6">Loading activity…</td></tr></tbody></table></div>
+    </section>
+  </main>
+<script>
+const token=localStorage.getItem('deployhub-token');
+if(!token)location.href='/login';
+function setTheme(theme){document.documentElement.dataset.theme=theme;const button=document.getElementById('themeToggle');const dark=theme==='dark';button.textContent=dark?'☀️':'🌙';button.title=dark?'Switch to light mode':'Switch to dark mode';button.setAttribute('aria-label',button.title);localStorage.setItem('deployhub-theme',theme)}
+function toggleTheme(){setTheme(document.documentElement.dataset.theme==='dark'?'light':'dark')}
+setTheme(localStorage.getItem('deployhub-theme')|| (matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'));
+async function api(path,options={}){const res=await fetch(path,{...options,headers:{...(options.headers||{}),Authorization:`Bearer ${token}`,'Content-Type':'application/json'}});if(res.status===401){logout();throw Error('Your session expired. Please sign in again.')}if(res.status===403)throw Error('Admin access required. Sign in with an administrator account.');const data=await res.json();if(!res.ok)throw Error(data.detail||'Request failed');return data}
+function logout(){localStorage.removeItem('deployhub-token');localStorage.removeItem('deployhub-role');location.href='/login'}
+function esc(value){return String(value??'—').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]))}
+function pill(value,kind=''){return `<span class="pill ${kind}">${esc(value)}</span>`}
+async function stopApp(application){if(!confirm(`Stop ${application}? This will interrupt the running application.`))return;try{await api(`/admin/applications/${encodeURIComponent(application)}/stop`,{method:'POST'});await loadAll()}catch(error){document.getElementById('message').textContent=error.message}}
+async function loadAll(){const message=document.getElementById('message');message.textContent='';try{const [data,audit]=await Promise.all([api('/admin/applications'),api('/admin/audit')]);const apps=data.applications||[];document.getElementById('total').textContent=apps.length;document.getElementById('running').textContent=apps.filter(app=>app.status==='running').length;document.getElementById('unhealthy').textContent=apps.filter(app=>app.health==='unhealthy').length;document.getElementById('stopped').textContent=apps.filter(app=>app.status!=='running').length;const body=document.getElementById('apps');body.innerHTML=apps.length?apps.map(app=>`<tr><td>${esc(app.user_id)}</td><td><span class="app-name">${esc(app.application)}</span></td><td>${pill(app.status,app.status==='running'?'good':'')}</td><td>${pill(app.health,app.health==='healthy'?'good':app.health==='unhealthy'?'bad':'')}</td><td>${esc(app.version)}</td><td><span class="subtle" title="${esc(app.image)}">${esc(app.image)}</span></td><td>${app.status==='running'?`<button class="button stop" data-app="${esc(app.application)}">Stop app</button>`:'—'}</td></tr>`).join(''):'<tr><td class="empty" colspan="7">No applications are registered yet.</td></tr>';body.querySelectorAll('button[data-app]').forEach(button=>button.addEventListener('click',()=>stopApp(button.dataset.app)));const events=audit.events||[];document.getElementById('audit').innerHTML=events.length?events.map(event=>`<tr><td>${esc(event.timestamp)}</td><td>${esc(event.admin_user)}</td><td>${esc(event.action)}</td><td>${esc(event.application)}</td><td>${esc(event.owner)}</td><td>${pill(event.result,event.result==='stopped'?'good':'')}</td></tr>`).join(''):'<tr><td class="empty" colspan="6">No admin actions recorded.</td></tr>'}catch(error){message.textContent=error.message;document.getElementById('apps').innerHTML='<tr><td class="empty" colspan="7">Unable to load applications.</td></tr>'}}
+loadAll();
+</script>
+</body>
+</html>
